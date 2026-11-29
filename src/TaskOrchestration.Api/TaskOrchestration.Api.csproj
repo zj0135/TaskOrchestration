@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <ProjectReference Include="../TaskOrchestration.Core/TaskOrchestration.Core.csproj" />
+    <ProjectReference Include="../TaskOrchestration.Infrastructure/TaskOrchestration.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

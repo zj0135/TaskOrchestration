@@ -1,0 +1,23 @@
+**/bin/
+**/obj/
+**/node_modules/
+**/dist/
+.tools/
+data/
+artifacts/
+TestResults/
+.vs/
+.idea/
+*.user
+*.local.json
+.env
+.env.*
+!.env.example
+*.log
+# Local verification assets are intentionally excluded from source control.
+tests/
+tools/TaskOrchestration.AcpProbe/
+tools/acp/
+tools/smoke/
+scripts/verify.ps1
+docs/*verification*.md

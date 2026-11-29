@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TaskOrchestration.Api/TaskOrchestration.Api.csproj" />
+    <Project Path="src/TaskOrchestration.Core/TaskOrchestration.Core.csproj" />
+    <Project Path="src/TaskOrchestration.Infrastructure/TaskOrchestration.Infrastructure.csproj" />
+    <Project Path="src/TaskOrchestration.Runner/TaskOrchestration.Runner.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/TaskOrchestration.ContractGenerator/TaskOrchestration.ContractGenerator.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="AgentClientProtocol" />
+    <ProjectReference Include="../TaskOrchestration.Core/TaskOrchestration.Core.csproj" />
+  </ItemGroup>
+</Project>

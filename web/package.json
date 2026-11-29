@@ -1,0 +1,29 @@
+{
+  "name": "task-orchestration-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview",
+    "contracts": "dotnet run --project ../tools/TaskOrchestration.ContractGenerator -- src/api/contracts.generated.ts",
+    "contracts:check": "dotnet run --project ../tools/TaskOrchestration.ContractGenerator -- src/api/contracts.generated.ts --check"
+  },
+  "dependencies": {
+    "element-plus": "2.14.9",
+    "pinia": "4.1.0",
+    "vue": "3.5.46",
+    "vue-router": "5.5.3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.0.11",
+    "typescript": "5.9.3",
+    "vite": "8.4.0",
+    "vue-tsc": "3.3.14"
+  }
+}
