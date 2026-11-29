@@ -1,8 +1,8 @@
 # TaskOrchestration
 
-团队共享的软件开发任务编排平台。后端面向 .NET 10，API 与 Runner 分进程运行；前端使用 Vue 3、TypeScript、Vite。SQLite、任务调度和 Git/SVN 工作区将在 M1/M2 接入。
+团队共享的软件开发任务编排平台。后端面向 .NET 10，API 与 Runner 分进程运行；前端使用 Vue 3、TypeScript、Vite。已实现 M0/M1：SQLite、配置 API、持久化工作队列、Runner 及真实 Agent 探测。
 
-目前实现 M0 工程与协议基础。前端启动页使用真实 API 健康检查，业务看板和任务发布按后续里程碑实现。平台不包含用户登录或角色权限。
+前端启动页使用真实 API 健康检查，业务看板和任务发布按后续里程碑实现。Git/SVN 项目配置已可保存，实际仓库操作在 M2 实现。平台不包含用户登录或角色权限。
 
 ## 环境
 
@@ -31,9 +31,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 Web
 
 浏览器访问 `http://localhost:5173`。API 健康检查位于 `http://localhost:5080/api/health`。Vite 将 `/api` 和 `/hubs` 转发给 API；代理地址可在 `web/.env.local` 中覆盖，示例见 `web/.env.example`。
 
-Runner 当前只检查 API 连通性并报告状态变化，工作领取和心跳持久化在 M1 实现。API 不启动 Agent 或仓库命令。
+Runner 从 API 领取已支持的工作，定期续租与查询控制指令，执行 Agent 探测并回传结果；API 不启动 Agent 或仓库命令。默认总容量 4、分配保留 1（包含在总数内），普通工作最多 3 个。运行配置通过 API 修改，部署参数通过 appsettings 或环境变量覆盖。
 
-两个后端宿主的 `Storage:Root` 默认相对于各自项目目录为 `../../data`，可以通过环境变量 `Storage__Root` 配置。运行产物、临时工作区和凭据不进入源文件；数据目录已经忽略。SQLite 数据库仅预留路径，M0 不创建业务数据库。
+两个后端宿主的 `Storage:Root` 默认相对于各自项目目录为 `../../data`，可以通过环境变量 `Storage__Root` 配置。API 启动自动执行 EF Core 迁移并启用 WAL，数据库位于 `data/db/task-orchestration.db`。运行产物、临时工作区和凭据不进入源文件；数据目录已经忽略。
+
+同机 API 与 Runner 应指向同一个数据根目录。Runner 只通过 HTTP 访问业务数据，持久化自身标识、运行清单与待回传文件；同一 Runner 数据目录由文件锁保证只有一个执行进程使用。正常退出使用 Ctrl+C，已运行的 Agent 会先停止并核实进程退出。
+
+EF Core 命令工具按版本锁定，需要新增迁移时执行：
+
+```powershell
+dotnet tool restore
+dotnet ef migrations add YourMigration --project src/TaskOrchestration.Infrastructure --output-dir Persistence/Migrations/Sqlite
+```
+
+无需为日常启动手工执行迁移。完整 API 用法及故障边界见 [M1 持久化与调度说明](docs/m1-foundation.md)。
 
 ## 验证与契约
 
@@ -66,3 +77,4 @@ dotnet run --project tools/TaskOrchestration.ContractGenerator -- web/src/api/co
 - [实施任务与完成记录](docs/tasks.md)
 - [通信契约](docs/contracts.md)
 - [ACP 接入与兼容性](docs/acp-integration.md)
+- [M1 持久化与调度说明](docs/m1-foundation.md)

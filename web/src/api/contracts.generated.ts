@@ -33,6 +33,10 @@ export interface AgentProbeDto {
   error: ApiError | null
 }
 
+export interface AgentProbeWork {
+  agent: AgentProfileDto
+}
+
 export interface AgentProfileDto {
   id: string
   name: string
@@ -112,6 +116,10 @@ export interface BranchListDto {
   operationId: string | null
 }
 
+export interface BranchQueryWork {
+  project: ProjectDto
+}
+
 export interface BranchReference {
   repositoryType: RepositoryType
   key: string
@@ -154,6 +162,11 @@ export interface CompleteWorkRequest {
   result: unknown
   error: ApiError | null
   processExitConfirmed: boolean
+}
+
+export interface CompletionResponse {
+  workItemId: string
+  status: WorkItemStatus
 }
 
 export interface ContinueTaskRequest {
@@ -301,6 +314,12 @@ export interface RunDto {
 
 export type RunStatus = 'Preparing' | 'Running' | 'Waiting' | 'Finished' | 'Failed' | 'Interrupted' | 'Cancelling' | 'Cancelled'
 
+export interface RunnerConnectionOptions {
+  heartbeatSeconds: number
+  onlineTimeoutSeconds: number
+  leaseSeconds: number
+}
+
 export interface RunnerEventDto {
   sourceEventId: string
   lease: LeaseReference
@@ -351,6 +370,11 @@ export interface SaveConfigurationRequest<T> {
   operationId: string
   expectedVersion: number
   value: T | null
+}
+
+export interface StartOperationRequest {
+  operationId: string
+  expectedVersion: number
 }
 
 export interface StorageUsageDto {

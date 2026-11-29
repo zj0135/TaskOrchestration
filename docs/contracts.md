@@ -1,6 +1,6 @@
 # M0 通信契约
 
-版本：0.1，2026-11-29。实现来源为 `src/TaskOrchestration.Core/Contracts`。本节固定后续接口的字段、状态和路由约定；M0 仅开放 `GET /api/health`，业务路由在对应实施任务中开放。
+版本：0.2，2026-11-29。实现来源为 `src/TaskOrchestration.Core/Contracts`。本节固定字段、状态和路由约定；M1 已开放配置、诊断操作、运行状态及 Runner 通信接口，列表见 [M1 说明](m1-foundation.md)。任务业务接口仍在对应阶段开放。
 
 ## 类型与字段
 
@@ -41,7 +41,7 @@ Failed、Cancelled 的列为空，不伪装成 Completed。取消请求与任务
 
 错误采用 RFC 9457 Problem Details 字段，加 `code`、`traceId`、可选 `currentVersion` 和字段校验 `errors`。例如 `version_conflict`、`lease_stale`、`agent_start_failed`、`acp_disconnected`。错误信息不应包含凭据或整份进程环境。
 
-固定路由集中在 `ApiRoutes`，与设计第 11 节对应。M0 未实现的路由返回 404，不能用模拟成功响应冒充业务实现。
+固定路由集中在 `ApiRoutes`，与设计第 11 节对应。未实现的路由返回 404。配置 POST/PUT 使用 `SaveConfigurationRequest<T>`，外层为 operationId、expectedVersion、value；探测与分支刷新使用 `StartOperationRequest`。M1 额外开放 GET `/api/agent-profiles/{id}/probe` 读取最近探测的版本与结果。
 
 ## Runner 通信
 
