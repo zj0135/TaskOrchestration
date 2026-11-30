@@ -33,6 +33,11 @@ export interface AgentProbeDto {
   error: ApiError | null
 }
 
+export interface AgentProbeOperationDto {
+  configurationVersion: number
+  operation: OperationDto
+}
+
 export interface AgentProbeWork {
   agent: AgentProfileDto
 }

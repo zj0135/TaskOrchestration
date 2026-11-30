@@ -55,3 +55,10 @@ Failed、Cancelled 的列为空，不伪装成 Completed。取消请求与任务
 租约是执行归属证据，不是用户认证。过期租约不能提交状态，过期也不能单独证明原进程退出。API 是唯一业务 SQLite 访问方。
 
 SignalR `/hubs/tasks` 留待 M3；先持久化再推送，前端按事件游标补取与去重，不以连接通知作为唯一事实。
+
+## M2 诊断与缓存补充
+
+- `GET /api/projects/{id}/branches` 返回当前项目配置版本的真实缓存；保存项目即失效。`operationId` 指向同版本最近的刷新操作。查询结果由 Runner 回传，API 不启动 CLI。
+- `GET /api/agent-profiles/{id}/probe-operation` 返回 `AgentProbeOperationDto` 或空值：`configurationVersion` 与 `operation`。刷新页面后仍可追踪已排队/运行的探测。
+- `GET /api/agent-profiles/{id}/probe` 继续返回最后一次有效探测结果。界面比较 `configurationVersion` 与 Agent 当前 `version` 判断过期；较早操作迟到不覆盖较新的结果。
+- 工作区准备、检查与归属当前为内部组件，M3 通过有效执行租约接入，不提供脱离工作队列的手工执行接口。

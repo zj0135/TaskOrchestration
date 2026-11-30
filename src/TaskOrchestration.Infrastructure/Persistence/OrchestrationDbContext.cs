@@ -74,6 +74,8 @@ public sealed class OrchestrationDbContext(DbContextOptions<OrchestrationDbConte
             {
                 if (entry.Entity is AgentProfileRecord && entry.Properties.Where(x => x.IsModified).All(x => x.Metadata.Name == nameof(AgentProfileRecord.LastProbeJson)))
                     continue;
+                if (entry.Entity is ProjectRecord && entry.Properties.Where(x => x.IsModified).All(x => x.Metadata.Name == nameof(ProjectRecord.BranchCacheJson)))
+                    continue;
                 entry.Entity.Version = checked(entry.Property(x => x.Version).OriginalValue + 1);
             }
         return base.SaveChangesAsync(cancellationToken);

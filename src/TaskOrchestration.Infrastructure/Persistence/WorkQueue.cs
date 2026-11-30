@@ -194,7 +194,23 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         }
         if (request.Status == WorkItemStatus.Failed && request.Error is null) throw new DomainException("validation_failed", "Failed work requires an error.");
         var transition = policy.Plan(ToDto(work), request);
-        if (work.Kind == WorkItemKind.ProbeAgent && request.Status == WorkItemStatus.Succeeded)
+        if (work.Kind == WorkItemKind.QueryBranches && request.Status == WorkItemStatus.Succeeded)
+        {
+            var snapshot = JsonData.Read<BranchQueryWork>(work.PayloadJson).Project;
+            var result = request.Result.Deserialize<BranchListDto>(JsonData.Options) ?? throw new DomainException("invalid_branch_result", "Missing branch result.");
+            ConfigurationService.Require(result.ProjectId == snapshot.Id && result.ProjectVersion == snapshot.Version && result.Branches is not null &&
+                result.Branches.All(x => x.RepositoryType == snapshot.RepositoryType && !string.IsNullOrWhiteSpace(x.Key) && !string.IsNullOrWhiteSpace(x.Location)) &&
+                result.Branches.Select(x => x.Key).Distinct().Count() == result.Branches.Length, "Branch result does not match the claimed project.");
+            var project = await db.Projects.FindAsync([snapshot.Id], ct) ?? throw ConfigurationService.NotFound("Project");
+            var cache = project.BranchCacheJson is null ? null : JsonData.Read<BranchListDto>(project.BranchCacheJson);
+            var previousWork = cache?.OperationId is { } previousId ? await db.WorkItems.FindAsync([previousId], ct) : null;
+            if (project.Version == snapshot.Version && (previousWork is null || previousWork.CreatedAtUtc <= work.CreatedAtUtc))
+                project.BranchCacheJson = JsonData.Write(result with { RefreshedAtUtc = Now, OperationId = work.Id });
+        }
+        var newerProbeCompleted = work.Kind == WorkItemKind.ProbeAgent && await db.WorkItems.AnyAsync(x => x.AgentProfileId == work.AgentProfileId &&
+            x.Kind == WorkItemKind.ProbeAgent && x.CreatedAtUtc > work.CreatedAtUtc &&
+            (x.Status == WorkItemStatus.Succeeded || x.Status == WorkItemStatus.Failed || x.Status == WorkItemStatus.Cancelled), ct);
+        if (work.Kind == WorkItemKind.ProbeAgent && request.Status == WorkItemStatus.Succeeded && !newerProbeCompleted)
         {
             var snapshot = JsonData.Read<AgentProbeWork>(work.PayloadJson);
             var capability = request.Result.Deserialize<AgentCapabilitySnapshot>(JsonData.Options) ?? throw new DomainException("invalid_probe_result", "Missing capability snapshot.");
@@ -203,7 +219,7 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
             row.LastProbeJson = JsonData.Write(new AgentProbeDto(row.Id, snapshot.Agent.Version, request.Lease.RunnerId, Now, true, capability, null));
             // Probe metadata is not a configuration edit: keep the configuration concurrency version unchanged.
         }
-        else if (work.Kind == WorkItemKind.ProbeAgent && work.AgentProfileId is { } agentId)
+        else if (work.Kind == WorkItemKind.ProbeAgent && work.AgentProfileId is { } agentId && !newerProbeCompleted)
         {
             var row = await db.AgentProfiles.FindAsync([agentId], ct);
             if (row is not null) row.LastProbeJson = JsonData.Write(new AgentProbeDto(agentId, JsonData.Read<AgentProbeWork>(work.PayloadJson).Agent.Version, request.Lease.RunnerId, Now, false, null, request.Error));

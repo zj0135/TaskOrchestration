@@ -17,7 +17,7 @@ public sealed class DiagnosticCompletionPolicy : IWorkCompletionPolicy
 {
     public WorkTransition Plan(WorkItemDto work, CompleteWorkRequest completion)
     {
-        if (work.Kind is not WorkItemKind.ProbeAgent)
+        if (work.Kind is not (WorkItemKind.ProbeAgent or WorkItemKind.QueryBranches))
             throw new DomainException("work_kind_not_implemented", "This stage has no completion policy yet.", 409);
         return new(null, []);
     }

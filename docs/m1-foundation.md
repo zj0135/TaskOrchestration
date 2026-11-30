@@ -83,7 +83,7 @@ Runner 保存 `runner-id`、`manifests`、`spool/events` 与 `spool/completions`
 - 过期或冲突的本地回传文件移入 spool/rejected 供核查，不静默删除。
 - 存储用量异步采样，SQLite 大小包含主文件、WAL、SHM，读取失败返回 null；界面不能将其显示为 0。
 
-当前不开放任务发布/执行/交付业务端点，也没有完整配置页面。M1 已保存两类仓库配置；分支发现、检出、隔离工作区与仓库测试继续按 M2 推进。未实现的工作种类不会被当前 Runner 领取。
+M1 阶段不开放任务发布/执行/交付业务端点。后续 M2 已补齐配置页面、两类仓库分支发现、检出与工作区组件，见 [M2 说明](m2-repositories-and-settings.md)。未实现的工作种类不会被 Runner 领取。
 
 ## 已执行的检查
 

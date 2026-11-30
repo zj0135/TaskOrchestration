@@ -18,6 +18,7 @@ public sealed record AgentCapabilitySnapshot(int ProtocolVersion, string? Name, 
     JsonElement AgentCapabilities, JsonElement ClientCapabilities, DateTimeOffset NegotiatedAtUtc);
 public sealed record AgentProbeDto(Guid AgentProfileId, int ConfigurationVersion, string RunnerId, DateTimeOffset ProbedAtUtc,
     bool Succeeded, AgentCapabilitySnapshot? Capabilities, ApiError? Error);
+public sealed record AgentProbeOperationDto(int ConfigurationVersion, OperationDto Operation);
 public sealed record BranchListDto(Guid ProjectId, int ProjectVersion, BranchReference[] Branches, DateTimeOffset? RefreshedAtUtc, Guid? OperationId);
 public sealed record StorageUsageDto(string DatabasePath, string WorkspacePath, string ArtifactPath,
     string? DatabaseBytes, string? WorkspaceBytes, string? ArtifactBytes, DateTimeOffset? SampledAtUtc);

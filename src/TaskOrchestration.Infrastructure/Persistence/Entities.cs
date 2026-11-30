@@ -11,6 +11,7 @@ public sealed class ProjectRecord : VersionedRecord
     public RepositoryType RepositoryType { get; set; }
     public string RepositoryUrl { get; set; } = "";
     public string ConfigurationJson { get; set; } = "{}";
+    public string? BranchCacheJson { get; set; }
 }
 public sealed class AgentProfileRecord : VersionedRecord
 {

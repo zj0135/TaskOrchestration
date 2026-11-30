@@ -1,4 +1,3 @@
-using Microsoft.EntityFrameworkCore;
 using TaskOrchestration.Core.Contracts;
 using TaskOrchestration.Infrastructure.Persistence;
 
@@ -22,16 +21,10 @@ public static class ConfigurationEndpoints
         app.MapPost(ApiRoutes.AgentProbe, async (Guid id, StartOperationRequest request, WorkQueue queue, CancellationToken ct) =>
         { var result = await queue.StartProbeAsync(id, request, ct); return Results.Accepted($"/api/operations/{result.Id}", new { operationId = result.Id }); });
         app.MapGet("/api/agent-profiles/{id:guid}/probe", (Guid id, ConfigurationService service, CancellationToken ct) => service.LastProbeAsync(id, ct));
+        app.MapGet("/api/agent-profiles/{id:guid}/probe-operation", (Guid id, ConfigurationService service, CancellationToken ct) => service.LastProbeOperationAsync(id, ct));
         app.MapPost(ApiRoutes.RefreshBranches, async (Guid id, StartOperationRequest request, WorkQueue queue, CancellationToken ct) =>
         { var result = await queue.RefreshBranchesAsync(id, request, ct); return Results.Accepted($"/api/operations/{result.Id}", new { operationId = result.Id }); });
-        app.MapGet(ApiRoutes.Branches, async (Guid id, DatabaseStore store, CancellationToken ct) =>
-        {
-            await using var db = store.CreateContext();
-            var project = await db.Projects.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Project");
-            // Actual branch cache is populated by the repository handlers introduced in M2.
-            var work = await db.WorkItems.Where(x => x.ProjectId == id && x.Kind == WorkItemKind.QueryBranches).OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
-            return new BranchListDto(id, project.Version, [], null, work?.Id);
-        });
+        app.MapGet(ApiRoutes.Branches, (Guid id, ConfigurationService service, CancellationToken ct) => service.BranchesAsync(id, ct));
         app.MapGet(ApiRoutes.Operations, (Guid id, WorkQueue queue, CancellationToken ct) => queue.OperationAsync(id, ct));
     }
 }

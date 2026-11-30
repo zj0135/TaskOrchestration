@@ -42,6 +42,7 @@ public sealed class ConfigurationService(DatabaseStore store)
         value = value with { Id = row.Id, Name = value.Name.Trim(), Version = id is null ? 1 : row.Version + 1 };
         row.Name = value.Name; row.RepositoryType = value.RepositoryType; row.RepositoryUrl = value.RepositoryUrl;
         row.ConfigurationJson = JsonData.Write(value);
+        row.BranchCacheJson = null;
         if (id is null) db.Projects.Add(row);
         Receipts.Add(db, request.OperationId, scope, request, value);
         return value;
@@ -100,6 +101,24 @@ public sealed class ConfigurationService(DatabaseStore store)
         await using var db = store.CreateContext();
         var row = await db.AgentProfiles.FindAsync([id], ct) ?? throw NotFound("Agent");
         return row.LastProbeJson is null ? null : JsonData.Read<AgentProbeDto>(row.LastProbeJson);
+    }
+    public async Task<AgentProbeOperationDto?> LastProbeOperationAsync(Guid id, CancellationToken ct = default)
+    {
+        await using var db = store.CreateContext();
+        if (!await db.AgentProfiles.AnyAsync(x => x.Id == id, ct)) throw NotFound("Agent");
+        var work = await db.WorkItems.AsNoTracking().Where(x => x.AgentProfileId == id && x.Kind == WorkItemKind.ProbeAgent).OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+        return work is null ? null : new(JsonData.Read<AgentProbeWork>(work.PayloadJson).Agent.Version,
+            new(work.Id, work.Kind, work.Status, work.ResultJson is null ? null : JsonData.Read<System.Text.Json.JsonElement>(work.ResultJson), work.LastErrorJson is null ? null : JsonData.Read<ApiError>(work.LastErrorJson)));
+    }
+    public async Task<BranchListDto> BranchesAsync(Guid id, CancellationToken ct = default)
+    {
+        await using var db = store.CreateContext();
+        var project = await db.Projects.FindAsync([id], ct) ?? throw NotFound("Project");
+        var cache = project.BranchCacheJson is null ? null : JsonData.Read<BranchListDto>(project.BranchCacheJson);
+        var works = await db.WorkItems.AsNoTracking().Where(x => x.ProjectId == id && x.Kind == WorkItemKind.QueryBranches)
+            .OrderByDescending(x => x.CreatedAtUtc).Take(20).ToListAsync(ct);
+        var latest = works.FirstOrDefault(x => JsonData.Read<BranchQueryWork>(x.PayloadJson).Project.Version == project.Version);
+        return cache?.ProjectVersion == project.Version ? cache with { OperationId = latest?.Id } : new(id, project.Version, [], null, latest?.Id);
     }
     public static RuntimeSettingsDto EffectiveSettings(RuntimeSettingsDto settings, AgentProfileDto? agent) => agent is null ? settings : settings with
     {
