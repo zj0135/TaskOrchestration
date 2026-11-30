@@ -54,6 +54,31 @@ app.MapAttachmentEndpoints();
 app.MapArtifactEndpoints();
 app.MapRunnerEndpoints();
 app.MapHub<TaskHub>(ApiRoutes.TaskHub);
+
+var webRoot = new[]
+{
+    Path.Combine(app.Environment.ContentRootPath, "wwwroot"),
+    Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+    Path.GetFullPath(Path.Combine(app.Environment.ContentRootPath, "..", "..", "web", "dist")),
+}.FirstOrDefault(dir => Directory.Exists(dir) && File.Exists(Path.Combine(dir, "index.html")));
+
+if (webRoot is not null)
+{
+    var provider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(webRoot);
+    app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = provider });
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = provider });
+    app.MapFallback(async context =>
+    {
+        if (context.Request.Path.StartsWithSegments("/api") || context.Request.Path.StartsWithSegments("/hubs"))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+        context.Response.ContentType = "text/html; charset=utf-8";
+        await context.Response.SendFileAsync(Path.Combine(webRoot, "index.html"), context.RequestAborted);
+    });
+}
+
 app.Run();
 
 public partial class Program;

@@ -37,6 +37,10 @@ export async function api<T>(
 export function message(error: unknown): string {
   if (error instanceof ApiFailure && error.status === 409)
     return `配置已发生变化或操作冲突，草稿已保留。请重新加载后核对修改。${error.message}`
+  if (error instanceof TypeError)
+    return '无法连接服务端 API，请检查服务是否在线；当前表单或输入内容已保留。'
+  if (error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError'))
+    return '请求服务端超时，请稍后重试；当前输入内容已保留。'
   return error instanceof Error ? error.message : '请求失败，请重试。'
 }
 

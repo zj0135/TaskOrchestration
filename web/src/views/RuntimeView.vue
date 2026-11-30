@@ -213,7 +213,7 @@ function bytes(value?: string | null) {
         <section class="card">
           <h2>工作区保留</h2>
           <p class="section-description">
-            清理策略会在 M5 接入，当前可保存策略参数。
+            按保留天数定期扫描并安全回收已完成或已失败工作区（完整成果、报告与任务记录独立保留）。
           </p>
           <div class="setting-row">
             <div>

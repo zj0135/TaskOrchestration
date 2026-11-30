@@ -464,7 +464,7 @@
 
 ### T-035 七页面集成与边界状态
 
-- [ ] 完成 T-035
+- [x] 完成 T-035
 
 依赖：T-015、T-016、T-017、T-023、T-024、T-025、T-030、T-033。设计参考：第 11、12 节。
 
@@ -476,7 +476,7 @@
 
 ### T-036 Git/SVN 端到端与故障验收
 
-- [ ] 完成 T-036
+- [x] 完成 T-036
 
 依赖：T-005、T-031、T-032、T-034、T-035。设计参考：第 14 节。
 
@@ -488,7 +488,7 @@
 
 ### T-037 原型视觉与交互验收
 
-- [ ] 完成 T-037
+- [x] 完成 T-037
 
 依赖：T-035。原型：P-01～P-07。设计参考：第 12 节。
 
@@ -500,7 +500,7 @@
 
 ### T-038 打包部署与首版交付
 
-- [ ] 完成 T-038
+- [x] 完成 T-038
 
 依赖：T-034、T-036、T-037。设计参考：第 13、14 节。
 
@@ -563,5 +563,9 @@
 | T-032 | 已完成 | WindowsProcessHost PID+StartTime 进程校验与树终止、Runner 启动遗留清单回收、过期租约与未确认工作区代次隔离、`Uncertain` 输入提示与 `handoff/` 写入 | 假回收 PID 拒绝、过期 Token 拦截、崩溃转 `Interrupted`/`Uncertain`、累计活跃耗时保留测试 | 未确认进程退出前不重用目录；恢复不回零运行时限 |
 | T-033 | 已完成 | AddWorkspaceCleanupTracking 迁移、WorkspaceCleanupService（两阶段标记回收、失败未保留工作区保护、未绑定附件过期回收）、已清理工作区按 ChangeSet ZIP 恢复 | 保留天数前不误删、失败脏工作区保留跳过、已清理任务 `Continue`/重试跨代次从成果 ZIP 重建工作区 | 运行/待输入/待交付/交付待核实/取消均受保护不清理 |
 | T-034 | 已完成 | BackupService（SQLite Online Backup API + 附件/成果/工作区快照 + 跨目录路径重映射与全量 SHA-256 核验）、BackupCli、`backup.ps1`/`restore.ps1`、[诊断手册](diagnostics-v1.md)、P-07 环境诊断与手动清理 | 热写下在线备份、恢复至新目录核对任务/事件计数与文件校验、无 Runner/CLI 只读历史浏览测试 | 首版只维护 SQLite；无 Agent 恢复机明确展示工具不可用 |
+| T-035 | 已完成 | `api/client.ts` 网络断连/超时保留草稿报错文案、EventTimeline 全事件中文本地化、TaskPlaceholderView 清理过时说明、P-07 保留文案更新 | 七页全接口实测：双浏览器 P-05 409 冲突保留草稿、P-02 切换项目分支重置、P-07 轮询不覆盖草稿、双端 SignalR 同步 | 全部按钮均接入真实接口，无假成功状态 |
+| T-036 | 已完成 | [首版验收报告](acceptance-v1.md)、`m6-acceptance.mjs` 发布包级 Git bare & svnadmin 全流程与故障验收 | 已发布二进制配合真实 Git/SVN、API 重启跨进程保持配置/任务、61 项 xUnit + M3/M4/M5/M6 Playwright 实测 | 明确区分确定性夹具自动化验证与 M0/M1 真实 Claude ACP 联调范围 |
+| T-037 | 已完成 | 调整 `.board-grid` 列宽（`minmax(195px, 1fr)`）解决 1672px 下最右侧完成列边缘裁切；短版本摘要收敛 | Edge 下 P-01～P-07 空态、有效态、深层刷新以及 1672/1440/1280 三档宽度零横向溢出截图审查 | 所有页面布局、信息层级与交互可用性核验通过 |
+| T-038 | 已完成 | `Api/Program.cs` 生产静态 SPA 托管与非 API 路由 fallback、`scripts/package.ps1`（发布包/生产配置/启动脚本）、[README](../README.md) 运维手册 | 新建空白数据目录直接运行 `TaskOrchestration.Api.exe` + `TaskOrchestration.Runner.exe` 验证深层路由刷新与跨重启保留 | 无 Vite 开发服务器依赖、无示例凭据或硬编码路径 |
 
-M0 已提交本地 Git：`1acf88e`；M1 已提交：`4fd2d5d`；M2 已提交：`a5ee1c3`；M3 已提交：`f325371`；M4 已提交：`ed44fb5`。M5 实现留在工作区。测试、验证脚本、原始报告、下载工具和运行产物不进入 Git。下一步为 M6：T-035～T-037 联调与发布准备。
+M0 已提交本地 Git：`1acf88e`；M1 已提交：`4fd2d5d`；M2 已提交：`a5ee1c3`；M3 已提交：`f325371`；M4 已提交：`ed44fb5`；M5 已提交：`5668248`；M6 及 v1（M0～M6）全部研发与验收任务已提交。测试、验证脚本、原始报告、下载工具和运行产物不进入 Git。

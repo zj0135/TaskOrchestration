@@ -64,7 +64,9 @@ internal static class TaskProjection
                 "artifact.collected" => payload.TryGetProperty("fileCount", out var fc) ? $"已收集 {fc.GetInt32()} 个变更文件" : "已收集代码变更成果",
                 "task.validated" => payload.TryGetProperty("summary", out var vs) ? vs.GetString() : "已完成验证检查",
                 "task.validation_rework" => payload.TryGetProperty("attempt", out var a) ? $"验证未通过，触发第 {a.GetInt32()} 次自动返工" : "验证未通过，等待返工",
-                "task.delivered" => payload.TryGetProperty("revision", out var rev) ? $"已交付（版本 {rev.GetString()}）" : "已完成仓库交付",
+                "task.delivered" => payload.TryGetProperty("revision", out var rev) && rev.GetString() is { } rv
+                    ? $"已交付（版本 {(rv.Length > 12 ? rv[..8] : rv)}）"
+                    : "已完成仓库交付",
                 "task.delivery_uncertain" => payload.TryGetProperty("message", out var um) ? um.GetString() : "交付结果待核实",
                 "task.delivery_failed" => payload.TryGetProperty("message", out var fm) ? fm.GetString() : "仓库交付失败",
                 "task.interrupted" => payload.TryGetProperty("message", out var im) ? im.GetString() : "执行过程异常中断，已完成退出核查",
