@@ -114,7 +114,7 @@ public sealed class WorkspaceManager(StoragePaths paths, IRepositoryAdapter adap
         if (!Directory.Exists(directory)) throw new DirectoryNotFoundException(directory);
         return directory;
     }
-    internal static async Task WriteAtomicAsync<T>(string path, T value, CancellationToken ct)
+    public static async Task WriteAtomicAsync<T>(string path, T value, CancellationToken ct)
     {
         var temporary = path + ".tmp";
         await using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))

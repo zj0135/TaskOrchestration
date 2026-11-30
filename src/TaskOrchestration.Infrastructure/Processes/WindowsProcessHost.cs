@@ -58,6 +58,48 @@ public sealed class WindowsProcessHost : IProcessHost
         return result.Append('\\', slashes * 2).Append('"').ToString();
     }
 
+    public static bool CanResolveExecutable(string executable, string? cwd = null)
+    {
+        if (string.IsNullOrWhiteSpace(executable)) return false;
+        try { _ = NativeProcess.ResolveExecutable(executable, cwd ?? Environment.CurrentDirectory, Environment.GetEnvironmentVariable("PATH") ?? ""); return true; }
+        catch { return false; }
+    }
+
+    public static bool IsProcessAlive(ProcessIdentity? identity)
+    {
+        if (identity is null || identity.ProcessId <= 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById(identity.ProcessId);
+            if (p.HasExited) return false;
+            return (p.StartTime.ToUniversalTime() - identity.StartedAtUtc).Duration() <= TimeSpan.FromSeconds(5);
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 5) { return false; }
+        catch { return false; }
+    }
+
+    public static async Task<bool> TryTerminateProcessTreeAsync(ProcessIdentity? identity, TimeSpan timeout, CancellationToken ct = default)
+    {
+        if (!IsProcessAlive(identity)) return true;
+        try
+        {
+            using var p = Process.GetProcessById(identity!.ProcessId);
+            if (p.HasExited || (p.StartTime.ToUniversalTime() - identity.StartedAtUtc).Duration() > TimeSpan.FromSeconds(5))
+                return true;
+            p.Kill(entireProcessTree: true);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeout);
+            await p.WaitForExitAsync(deadline.Token);
+            return true;
+        }
+        catch (ArgumentException) { return true; }
+        catch (InvalidOperationException) { return true; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 5) { return true; }
+        catch { return !IsProcessAlive(identity); }
+    }
+
     private sealed class NativeProcess : IManagedProcess
     {
         private readonly Process process;
@@ -141,7 +183,7 @@ public sealed class WindowsProcessHost : IProcessHost
             }
         }
 
-        private static string ResolveExecutable(string executable, string cwd, string path)
+        internal static string ResolveExecutable(string executable, string cwd, string path)
         {
             if (executable.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || executable.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Batch scripts require an explicitly configured shell. For npm tools prefer node plus the JavaScript entry point.");

@@ -334,17 +334,149 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         return true;
     }, ct);
 
-    public Task<int> ReconcileExpiredAsync(CancellationToken ct = default) => store.WriteAsync(async db =>
+    public async Task<int> StartupReconcileAsync(CancellationToken ct = default) => await ReconcileExpiredAsync(ct);
+
+    public async Task<int> ReconcileExpiredAsync(CancellationToken ct = default)
     {
-        var now = Now;
-        var expired = await db.WorkItems.Where(x => (x.Status == WorkItemStatus.Leased || x.Status == WorkItemStatus.Running) && x.LeaseExpiresAtUtc <= now).ToListAsync(ct);
-        foreach (var work in expired)
+        var (count, batch) = await store.WriteAsync(async db =>
         {
-            work.Status = WorkItemStatus.Reconciling;
-            AddEvent(db, work, "work.lease_expired", new { work.LeaseOwner, work.Generation });
+            var now = Now;
+            var events = new List<TaskEventRecord>();
+            var touched = new HashSet<Guid>();
+            var expired = await db.WorkItems.Where(x => (x.Status == WorkItemStatus.Leased || x.Status == WorkItemStatus.Running) && x.LeaseExpiresAtUtc <= now).ToListAsync(ct);
+            foreach (var work in expired)
+            {
+                work.Status = WorkItemStatus.Reconciling;
+                events.Add(AddEvent(db, work, "work.lease_expired", new { work.LeaseOwner, work.Generation }));
+                if (work.RunId is { } rid && await db.Runs.FindAsync([rid], ct) is { } run && run.Status is RunStatus.Preparing or RunStatus.Running or RunStatus.Cancelling)
+                    run.Status = RunStatus.Interrupted;
+                if (work.TaskId is { } tid) touched.Add(tid);
+            }
+            await db.SaveChangesAsync(ct);
+            return (expired.Count, await BuildBatchAsync(db, events, touched, ct));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return count;
+    }
+
+    public async Task<ReconcileRunnerResponse> ReconcileRunnerAsync(ReconcileRunnerRequest request, CancellationToken ct = default)
+    {
+        var (response, batch) = await store.WriteAsync(async db =>
+        {
+            ValidateRunnerId(request.RunnerId);
+            ConfigurationService.Require(request.Manifests is { Length: <= 256 }, "Invalid manifest list.");
+            var now = Now;
+            var decisions = new List<ReconcileDecisionDto>();
+            var events = new List<TaskEventRecord>();
+            var touched = new HashSet<Guid>();
+
+            foreach (var report in request.Manifests)
+            {
+                var work = await db.WorkItems.FindAsync([report.Lease.WorkItemId], ct);
+                if (work is null || work.LeaseOwner != request.RunnerId || work.LeaseToken != report.Lease.LeaseToken || work.Generation != report.Lease.Generation)
+                {
+                    decisions.Add(new(report.Lease.WorkItemId, false, true, null, "lease_stale_or_reclaimed"));
+                    continue;
+                }
+
+                if (work.Status is WorkItemStatus.Succeeded or WorkItemStatus.Failed or WorkItemStatus.Cancelled)
+                {
+                    decisions.Add(new(work.Id, false, true, null, "work_already_terminal"));
+                    continue;
+                }
+
+                var task = work.TaskId is { } tid ? await db.Tasks.FindAsync([tid], ct) : null;
+                var run = work.RunId is { } rid ? await db.Runs.FindAsync([rid], ct) : null;
+
+                if (report.ProcessAlive && !report.ProcessExitConfirmed && work.Status is WorkItemStatus.Leased or WorkItemStatus.Running)
+                {
+                    work.Status = WorkItemStatus.Running;
+                    work.LeaseExpiresAtUtc = now.AddSeconds(timing.LeaseSeconds);
+                    if (run is not null) run.LastHeartbeatAtUtc = now;
+                    var cancel = work.CancellationRequested || task?.CancellationRequested == true;
+                    events.Add(AddEvent(db, work, "runner.reconciled_running", new { work.Id, runId = work.RunId }));
+                    if (task is not null) touched.Add(task.Id);
+                    decisions.Add(new(work.Id, true, cancel, work.LeaseExpiresAtUtc, null));
+                    continue;
+                }
+
+                if (report.ProcessAlive && !report.ProcessExitConfirmed)
+                {
+                    decisions.Add(new(work.Id, false, true, null, "lease_reconciling_stop_required"));
+                    continue;
+                }
+
+                if (report.ProcessExitConfirmed && (work.Status == WorkItemStatus.Reconciling || report.Status == RunStatus.Interrupted))
+                {
+                    ApplyInterruptedReconciliation(db, work, task, run, now, events);
+                    if (task is not null)
+                    {
+                        if (task.CurrentRunId is { } crid)
+                        {
+                            var owned = await db.Workspaces.Where(w => w.TaskId == task.Id && w.OwningRunId == crid).ToListAsync(ct);
+                            foreach (var w in owned) w.OwningRunId = null;
+                        }
+                        if (work.RunId is { } wrid)
+                        {
+                            var owned = await db.Workspaces.Where(w => w.OwningRunId == wrid).ToListAsync(ct);
+                            foreach (var w in owned) w.OwningRunId = null;
+                        }
+                        touched.Add(task.Id);
+                    }
+                    decisions.Add(new(work.Id, false, false, null, "reconciled_interrupted"));
+                    continue;
+                }
+
+                decisions.Add(new(work.Id, work.Status is WorkItemStatus.Leased or WorkItemStatus.Running, false, work.LeaseExpiresAtUtc, null));
+            }
+
+            await TouchRunnerAsync(db, request.RunnerId, null, now, ct);
+            await db.SaveChangesAsync(ct);
+            return (new ReconcileRunnerResponse([.. decisions]), await BuildBatchAsync(db, events, touched, ct));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return response;
+    }
+
+    private void ApplyInterruptedReconciliation(OrchestrationDbContext db, WorkItemRecord work, TaskRecord? task,
+        RunRecord? run, DateTimeOffset now, List<TaskEventRecord> events)
+    {
+        var cancelRequested = work.CancellationRequested || task?.CancellationRequested == true;
+        work.Status = cancelRequested ? WorkItemStatus.Cancelled : WorkItemStatus.Failed;
+        work.ProcessExitConfirmed = true;
+        work.LastErrorJson ??= JsonData.Write(new ApiError("about:blank", "runner_crashed", 500, "runner_crashed",
+            "Runner or Agent exited unexpectedly; process termination confirmed.", work.Id.ToString("N")));
+
+        if (run is not null)
+        {
+            run.Status = cancelRequested ? RunStatus.Cancelled : RunStatus.Interrupted;
+            run.FinishedAtUtc ??= now;
         }
-        return expired.Count;
-    }, ct);
+
+        if (task is null) return;
+        task.UpdatedAtUtc = now;
+
+        if (cancelRequested)
+        {
+            task.CancellationRequested = false;
+            task.Status = TaskStatus.Cancelled;
+            task.WaitingReason = null;
+            events.Add(AddEvent(db, work, "task.cancelled", new { reconciled = true }));
+        }
+        else if (work.Kind == WorkItemKind.Deliver)
+        {
+            task.DeliveryStatus = DeliveryStatus.Uncertain;
+            task.Status = TaskStatus.Delivering;
+            task.WaitingReason = "交付执行进程在确认结果前中断，远端状态待核实，请先点击“核实远端交付”。";
+            events.Add(AddEvent(db, work, "task.delivery_uncertain", new { target = "", message = task.WaitingReason }));
+        }
+        else
+        {
+            task.Status = TaskStatus.Failed;
+            task.WaitingReason = "执行器或 Agent 进程异常中断，已确认旧进程退出并保留运行历史与现场，可点击重试恢复。";
+            events.Add(AddEvent(db, work, "task.interrupted", new { message = task.WaitingReason, workKind = work.Kind.ToString() }));
+        }
+    }
 
     public Task<string> AllocateTaskNumberAsync(CancellationToken ct = default) => store.WriteAsync(db => AllocateTaskNumberAsync(db, ct), ct);
     internal static async Task<string> AllocateTaskNumberAsync(OrchestrationDbContext db, CancellationToken ct)

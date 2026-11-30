@@ -41,6 +41,17 @@ public sealed class RunnerApiClient : IDisposable
         PostNoContentAsync($"/api/runner/runs/{runId}/state", request, ct);
     public Task AcknowledgeInputAsync(Guid workItemId, AcknowledgeInputRequest request, CancellationToken ct) =>
         PostNoContentAsync($"/api/runner/work/{workItemId}/inputs/ack", request, ct);
+    public Task<ReconcileRunnerResponse> ReconcileAsync(ReconcileRunnerRequest request, CancellationToken ct) =>
+        PostAsync<ReconcileRunnerResponse>(ApiRoutes.ReconcileRunner, request, ct);
+    public async Task DownloadArtifactAsync(Guid artifactId, string destinationPath, CancellationToken ct)
+    {
+        using var response = await http.GetAsync($"/api/runner/artifacts/{artifactId}/content", HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode) await ReadAsync<object>(response, ct);
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        await using var target = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        await source.CopyToAsync(target, ct);
+    }
     public async Task DownloadAttachmentAsync(Guid attachmentId, string destinationPath, CancellationToken ct)
     {
         using var response = await http.GetAsync($"/api/runner/attachments/{attachmentId}/content", HttpCompletionOption.ResponseHeadersRead, ct);

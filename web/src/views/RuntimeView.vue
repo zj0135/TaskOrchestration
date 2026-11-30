@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import type { RuntimeSettingsDto } from '../api/contracts.generated'
+import type {
+  CleanupSummaryDto,
+  RuntimeSettingsDto,
+} from '../api/contracts.generated'
 import { api, message, mutation } from '../api/client'
 import { date, guardDraft } from '../composables/forms'
 import { useRuntime } from '../stores/runtime'
@@ -12,7 +15,8 @@ const runtime = useRuntime(),
   error = ref(''),
   notice = ref(''),
   loading = ref(true),
-  busy = ref(false)
+  busy = ref(false),
+  cleaning = ref(false)
 const dirty = computed(
     () => JSON.stringify(draft.value) !== JSON.stringify(saved.value),
   ),
@@ -60,6 +64,21 @@ function discard() {
     draft.value = { ...saved.value }
     error.value = ''
     notice.value = ''
+  }
+}
+async function runCleanupNow() {
+  if (cleaning.value) return
+  cleaning.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api<CleanupSummaryDto>('/runtime/cleanup', 'POST')
+    notice.value = `清理扫描完成：回收 ${res.cleanedWorkspaces} 个工作区，保留 ${res.skippedWorkspaces} 个失败待核查工作区，清理 ${res.cleanedAttachments} 个过期未绑定附件。`
+    await runtime.refresh()
+  } catch (e) {
+    error.value = message(e)
+  } finally {
+    cleaning.value = false
   }
 }
 function bytes(value?: string | null) {
@@ -295,7 +314,12 @@ function bytes(value?: string | null) {
         >
       </section>
       <section class="card">
-        <h2>存储信息</h2>
+        <div class="section-title">
+          <h2>存储信息</h2>
+          <button type="button" class="text-button" :disabled="cleaning" @click="runCleanupNow">
+            {{ cleaning ? '清理中…' : '立即清理过期资源' }}
+          </button>
+        </div>
         <dl class="storage-list">
           <div>
             <dt>SQLite 数据库</dt>
@@ -325,6 +349,23 @@ function bytes(value?: string | null) {
           >
           <p v-else class="muted">未知</p>
         </details>
+      </section>
+      <section class="card" v-if="runtime.status?.tools?.length">
+        <h2>执行工具与环境核查</h2>
+        <p class="small muted" v-if="!runtime.status.runnerOnline">
+          当前暂无 Runner 在线，仅支持查看历史任务、报告与下载成果。
+        </p>
+        <ul class="attachment-list">
+          <li v-for="tool in runtime.status.tools" :key="tool.name">
+            <StatusBadge :tone="tool.available ? 'success' : 'warning'">
+              {{ tool.available ? '可用' : '不可用' }}
+            </StatusBadge>
+            <span style="flex: 1">
+              <strong>{{ tool.name }}</strong>
+              <span class="small muted" style="display: block">{{ tool.detail }}</span>
+            </span>
+          </li>
+        </ul>
       </section>
     </aside>
   </div>

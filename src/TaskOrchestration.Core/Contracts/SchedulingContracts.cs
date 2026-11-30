@@ -8,7 +8,8 @@ public sealed record DispatchWork(TaskDto Task, ProjectDto Project, AgentProfile
 public sealed record DispatchResult(Guid? SelectedAgentProfileId, string? Reason, string? Question, string? SessionId, string? RawOutput);
 public sealed record ExecuteWork(TaskDto Task, ProjectDto Project, AgentProfileDto WorkerAgent, TaskInputDto[] PendingInputs,
     AttachmentDto[] Attachments, string? PreviousSessionId, Guid? ExistingWorkspaceId, int? ExistingGeneration,
-    string? ExistingBaseRevision, long PreviousActiveElapsedMilliseconds, string? HandoffSummary);
+    string? ExistingBaseRevision, long PreviousActiveElapsedMilliseconds, string? HandoffSummary,
+    Guid? RestoreFromArtifactId = null, string[]? UncertainInputNotes = null);
 public sealed record ExecutionReportDto(string Outcome, string Summary, string[] Artifacts, string[] Validation, string[] Blockers, string? Question);
 public sealed record ExecuteResult(ExecuteOutcome Outcome, string? Summary, string? Question, string? SessionId,
     Guid? WorkspaceId, int? WorkspaceGeneration, string? BaseRevision, long ActiveElapsedMilliseconds,
@@ -32,6 +33,12 @@ public sealed record ReleaseWorkspaceRequest(LeaseReference Lease, Guid RunId, b
 public sealed record UpdateRunStateRequest(LeaseReference Lease, string? SessionId, RunStatus? Status,
     long? ActiveElapsedMilliseconds, Guid? WorkspaceId, string? BaseRevision);
 public sealed record CompletionResponse(Guid WorkItemId, WorkItemStatus Status);
+public sealed record RunnerManifestReportDto(LeaseReference Lease, RunStatus Status, Guid? TaskId, Guid? RunId,
+    int WorkspaceGeneration, bool ProcessExitConfirmed, bool ProcessAlive, DateTimeOffset UpdatedAtUtc);
+public sealed record ReconcileRunnerRequest(string RunnerId, RunnerManifestReportDto[] Manifests);
+public sealed record ReconcileDecisionDto(Guid WorkItemId, bool KeepRunning, bool CancelWork, DateTimeOffset? LeaseExpiresAtUtc, string? Reason);
+public sealed record ReconcileRunnerResponse(ReconcileDecisionDto[] Decisions);
+public sealed record CleanupSummaryDto(int CleanedWorkspaces, int SkippedWorkspaces, int CleanedAttachments);
 public sealed record RunnerConnectionOptions
 {
     public int HeartbeatSeconds { get; init; } = 5;

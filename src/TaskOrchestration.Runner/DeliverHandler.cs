@@ -43,6 +43,17 @@ public sealed class DeliverHandler(IProcessHost host, StoragePaths paths, Reposi
             }
             else
             {
+                WorkControlDto control;
+                try { control = await api.ControlAsync(work.Lease, ct); }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                {
+                    throw new RepositoryException("delivery_paused_api_unreachable", $"API 暂时不可达，已暂停新的远端交付以防状态不一致：{ex.Message}");
+                }
+                if (!control.LeaseValid)
+                    throw new RepositoryException("lease_stale", "交付租约已失效，已阻止潜在的双重推送。");
+                if (control.CancellationRequested)
+                    throw new OperationCanceledException("任务已请求取消，终止远端交付。");
+
                 var commitMessage = FormatCommitMessage(payload);
                 result = await adapter.DeliverAsync(payload.Task.SourceBranch, payload.BaseRevision, handle.CodePath,
                     payload.Target, commitMessage, payload.DeliveryKey, async token =>

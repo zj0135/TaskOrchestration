@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using TaskOrchestration.Core.Abstractions;
@@ -39,14 +40,15 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
         var processExitConfirmed = true;
         var activeWatch = new Stopwatch();
         var consumedInputIds = new HashSet<Guid>();
+        var generation = payload.ExistingGeneration ?? Math.Max(1, work.Work.Generation);
+        var baseRevision = payload.ExistingBaseRevision ?? "";
+        string? sessionId = null;
 
         try
         {
             ct.ThrowIfCancellationRequested();
-            var generation = payload.ExistingGeneration ?? Math.Max(1, work.Work.Generation);
-            var baseRevision = !string.IsNullOrWhiteSpace(payload.ExistingBaseRevision)
-                ? payload.ExistingBaseRevision!
-                : await adapter.ResolveAsync(task.SourceBranch, ct);
+            if (string.IsNullOrWhiteSpace(baseRevision))
+                baseRevision = await adapter.ResolveAsync(task.SourceBranch, ct);
 
             var contextMarkdown = BuildContextMarkdown(payload);
             reservation = await api.ReserveWorkspaceAsync(
@@ -68,6 +70,12 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
             handle = await manager.PrepareAsync(
                 new(task.Id, runId, generation, project, task.SourceBranch, baseRevision, contextMarkdown),
                 (type, data) => pump.AppendAsync(type, data), ct);
+
+            if (payload.RestoreFromArtifactId is { } restoreId && payload.ExistingWorkspaceId is null)
+            {
+                await RestoreWorkspaceFromArtifactAsync(restoreId, handle.CodePath, project, command, ct);
+                await pump.AppendAsync("workspace.restored_from_artifact", new { artifactId = restoreId, generation });
+            }
 
             var checkout = handle.Manifest.Checkout!;
             await api.ReportWorkspacePreparedAsync(reservation.WorkspaceId, new(work.Lease, task.Id, runId, generation,
@@ -94,7 +102,6 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
             await processStarted(client.ProcessIdentity);
             await client.InitializeAsync(activeStop.Token);
 
-            string sessionId;
             var resumedSession = false;
             if (!string.IsNullOrWhiteSpace(payload.PreviousSessionId) && client.Capabilities?.LoadSession == true)
             {
@@ -120,7 +127,15 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
             while (true)
             {
                 activeStop.Token.ThrowIfCancellationRequested();
-                var control = await api.ControlAsync(work.Lease, activeStop.Token);
+                WorkControlDto control;
+                try
+                {
+                    control = await api.ControlAsync(work.Lease, activeStop.Token);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !activeStop.IsCancellationRequested)
+                {
+                    control = new(true, false, null, []);
+                }
                 if (!control.LeaseValid || control.CancellationRequested)
                     throw new OperationCanceledException(activeStop.Token);
 
@@ -166,6 +181,8 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
 
                     var result = new ExecuteResult(outcome, report.Summary, report.Question, sessionId,
                         reservation.WorkspaceId, generation, baseRevision, totalElapsed, report, artifactId);
+                    if (outcome != ExecuteOutcome.ReadyForValidation)
+                        await WriteHandoffAsync(task.Id, generation, outcome.ToString(), report.Summary, report.Question, report.Blockers);
                     return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId,
                         new(WorkItemStatus.Succeeded, JsonSerializer.SerializeToElement(result, ContractJson.Create()), null, false),
                         () => processExitConfirmed = true, processExitConfirmed);
@@ -177,6 +194,7 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                     var totalElapsed = payload.PreviousActiveElapsedMilliseconds + activeWatch.ElapsedMilliseconds;
                     var failResult = new ExecuteResult(ExecuteOutcome.Failed, $"实施 Agent 未返回合法执行报告：{parseError}", null,
                         sessionId, reservation.WorkspaceId, generation, baseRevision, totalElapsed, null);
+                    await WriteHandoffAsync(task.Id, generation, "Failed", failResult.Summary!, null, [parseError ?? "missing_execution_report"]);
                     return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId,
                         new(WorkItemStatus.Failed, JsonSerializer.SerializeToElement(failResult, ContractJson.Create()),
                             Error("missing_execution_report", $"实施 Agent 未按约定提交结构化执行报告：{parseError}"), false),
@@ -191,6 +209,7 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
         catch (Exception ex)
         {
             activeWatch.Stop();
+            var totalElapsed = payload.PreviousActiveElapsedMilliseconds + activeWatch.ElapsedMilliseconds;
             var cancelled = ct.IsCancellationRequested;
             var code = cancelled ? "work_cancelled"
                 : ex is OperationCanceledException ? "run_timeout"
@@ -198,8 +217,10 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                 : ex is FileNotFoundException or System.ComponentModel.Win32Exception ? "agent_start_failed"
                 : "execute_failed";
             if (client is null) processExitConfirmed = command.ProcessExitConfirmed;
+            try { await WriteHandoffAsync(task.Id, generation, cancelled ? "Cancelled" : "Interrupted", ex.Message, null, [code]); } catch { }
+            var partial = new ExecuteResult(ExecuteOutcome.Failed, ex.Message, null, sessionId, reservation?.WorkspaceId, generation, baseRevision, totalElapsed, null);
             var outcome = new HandlerResult(cancelled ? WorkItemStatus.Cancelled : WorkItemStatus.Failed,
-                JsonSerializer.SerializeToElement(new { }), cancelled ? null : Error(code, ex.Message), processExitConfirmed);
+                JsonSerializer.SerializeToElement(partial, ContractJson.Create()), cancelled ? null : Error(code, ex.Message), processExitConfirmed);
             return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId, outcome, () => processExitConfirmed = true, processExitConfirmed);
         }
     }
@@ -225,7 +246,81 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
         }
         await pump.FlushTurnMessagesAsync(client);
         foreach (var input in inputs)
-            await api.AcknowledgeInputAsync(work.Work.Id, new(work.Lease, input.Id, InputDeliveryStatus.Acknowledged), ct);
+            try { await api.AcknowledgeInputAsync(work.Work.Id, new(work.Lease, input.Id, InputDeliveryStatus.Acknowledged), ct); } catch { }
+    }
+
+    private async Task RestoreWorkspaceFromArtifactAsync(Guid artifactId, string codePath, ProjectDto project, RepositoryCommand command, CancellationToken ct)
+    {
+        var tempDir = Path.Combine(paths.Root, "runner", "tmp-restore", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var zipPath = Path.Combine(tempDir, "artifact.zip");
+        var extractDir = Path.Combine(tempDir, "extracted");
+        try
+        {
+            await api.DownloadArtifactAsync(artifactId, zipPath, ct);
+            ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+            var manifest = JsonSerializer.Deserialize<ArtifactManifest>(
+                await File.ReadAllTextAsync(Path.Combine(extractDir, "manifest.json"), ct), ContractJson.Create())
+                ?? throw new RepositoryException("artifact_restore_failed", "成果清单损坏，无法恢复工作区。");
+
+            foreach (var file in manifest.Files)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!string.IsNullOrWhiteSpace(file.PreviousPath) && file.Kind == ChangeKind.Renamed)
+                {
+                    var prevTarget = Path.Combine(codePath, file.PreviousPath.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(prevTarget))
+                    {
+                        if (project.RepositoryType == RepositoryType.Svn)
+                            await command.RunAsync(new(repoOptions.SvnExecutable, ["--non-interactive", "delete", "--force", "--", prevTarget], codePath), repoOptions.CommandTimeoutSeconds, ct);
+                        else
+                            File.Delete(prevTarget);
+                    }
+                }
+
+                var target = Path.Combine(codePath, file.Path.Replace('/', Path.DirectorySeparatorChar));
+                if (file.Kind == ChangeKind.Deleted)
+                {
+                    if (File.Exists(target))
+                    {
+                        if (project.RepositoryType == RepositoryType.Svn)
+                            await command.RunAsync(new(repoOptions.SvnExecutable, ["--non-interactive", "delete", "--force", "--", target], codePath), repoOptions.CommandTimeoutSeconds, ct);
+                        else
+                            File.Delete(target);
+                    }
+                    continue;
+                }
+
+                var afterBin = Path.Combine(extractDir, "files", file.FileId.ToString("N"), "after.bin");
+                if (File.Exists(afterBin))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    await File.WriteAllBytesAsync(target, await File.ReadAllBytesAsync(afterBin, ct), ct);
+                    if (project.RepositoryType == RepositoryType.Svn && file.Kind is ChangeKind.Added or ChangeKind.Copied or ChangeKind.Renamed)
+                        await command.RunAsync(new(repoOptions.SvnExecutable, ["--non-interactive", "add", "--force", "--parents", "--", target], codePath), repoOptions.CommandTimeoutSeconds, ct);
+                }
+                if (project.RepositoryType == RepositoryType.Svn && file.HasPropertyChanges)
+                {
+                    foreach (var kv in file.AfterProperties)
+                        await command.RunAsync(new(repoOptions.SvnExecutable, ["--non-interactive", "propset", kv.Key, kv.Value, "--", target], codePath), repoOptions.CommandTimeoutSeconds, ct);
+                }
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private async Task WriteHandoffAsync(Guid taskId, int generation, string status, string summary, string? question, string[] blockers)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(paths.Workspaces, taskId.ToString("N"), $"g{generation}", "handoff")).FullName;
+        var payload = new { taskId, generation, status, summary, question, blockers, updatedAtUtc = DateTimeOffset.UtcNow };
+        await WorkspaceManager.WriteAtomicAsync(Path.Combine(dir, "latest.json"), payload, CancellationToken.None);
+        var md = $"# Handoff ({status})\n\n- Task: `{taskId}` (Generation g{generation})\n- Time: {payload.updatedAtUtc:O}\n\n## Summary\n{summary}\n" +
+                 (string.IsNullOrWhiteSpace(question) ? "" : $"\n## Open Question\n{question}\n") +
+                 (blockers.Length > 0 ? $"\n## Blockers\n{string.Join('\n', blockers.Select(b => "- " + b))}\n" : "");
+        await File.WriteAllTextAsync(Path.Combine(dir, "summary.md"), md, new UTF8Encoding(false), CancellationToken.None);
     }
 
     private async Task<HandlerResult> CompleteCleanupAsync(AcpAgentClient? client, CancellationTokenSource drainStop, Task drain,
@@ -344,6 +439,17 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
             sb.AppendLine("\n## 补充要求 / 澄清回答");
             foreach (var input in payload.PendingInputs)
                 sb.AppendLine($"- [{input.Kind} | 需求 v{input.RequirementVersion}] {input.Content}");
+        }
+        if (payload.UncertainInputNotes is { Length: > 0 })
+        {
+            sb.AppendLine("\n## 待核实的早期输入（通信中断期间投递状态不确定）");
+            sb.AppendLine("以下输入上次投递期间连接曾中断，请先检查会话记录与当前工作区文件确认是否已执行，切勿重复执行有副作用的外部操作：");
+            foreach (var note in payload.UncertainInputNotes)
+                sb.AppendLine($"- {note}");
+        }
+        if (!string.IsNullOrWhiteSpace(payload.HandoffSummary))
+        {
+            sb.AppendLine($"\n## 上次执行交接说明\n{payload.HandoffSummary}");
         }
         sb.AppendLine("\n## 完成与报告约定（必须遵守）");
         sb.AppendLine("完成工作后，请在回复末尾输出一个严格 JSON 对象（不要修改无关目录）：");

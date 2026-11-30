@@ -22,8 +22,10 @@ public sealed record AgentProbeOperationDto(int ConfigurationVersion, OperationD
 public sealed record BranchListDto(Guid ProjectId, int ProjectVersion, BranchReference[] Branches, DateTimeOffset? RefreshedAtUtc, Guid? OperationId);
 public sealed record StorageUsageDto(string DatabasePath, string WorkspacePath, string ArtifactPath,
     string? DatabaseBytes, string? WorkspaceBytes, string? ArtifactBytes, DateTimeOffset? SampledAtUtc);
+public sealed record ToolDiagnosticDto(string Name, bool Available, string Detail);
 public sealed record RuntimeStatusDto(bool RunnerOnline, string? RunnerId, DateTimeOffset? LastHeartbeatAtUtc,
-    int ActiveWorkCount, int QueuedWorkCount, Guid[] ActiveTaskIds, StorageUsageDto Storage);
+    int ActiveWorkCount, int QueuedWorkCount, Guid[] ActiveTaskIds, StorageUsageDto Storage,
+    ToolDiagnosticDto[]? Tools = null);
 public sealed record RuntimeSettingsDto
 {
     public int MaxConcurrentRuns { get; init; } = 4;

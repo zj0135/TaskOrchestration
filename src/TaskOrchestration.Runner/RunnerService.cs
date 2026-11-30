@@ -2,10 +2,13 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using TaskOrchestration.Core.Abstractions;
 using TaskOrchestration.Core.Contracts;
+using TaskOrchestration.Infrastructure.Configuration;
+using TaskOrchestration.Infrastructure.Processes;
+using TaskOrchestration.Infrastructure.Workspaces;
 
 namespace TaskOrchestration.Runner;
 
-public sealed class RunnerService(RunnerApiClient api, RunnerState state, IEnumerable<IWorkHandler> handlers,
+public sealed class RunnerService(RunnerApiClient api, RunnerState state, StoragePaths paths, IEnumerable<IWorkHandler> handlers,
     RunnerConnectionOptions timing, IConfiguration configuration, ILogger<RunnerService> logger) : BackgroundService
 {
     private sealed class Active(ClaimedWorkDto claim, CancellationTokenSource stop)
@@ -28,12 +31,15 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, IEnume
     }
     private readonly ConcurrentDictionary<Guid, Active> active = new();
     private readonly SemaphoreSlim flushGate = new(1);
+    private DateTimeOffset? apiUnavailableSinceUtc;
+    private bool needsReconcile = true;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var registered = handlers.ToDictionary(x => x.Kind);
         var maxLocal = configuration.GetValue("Runner:MaxLocalSlots", 16);
         if (maxLocal is < 1 or > 256) throw new InvalidOperationException("Runner:MaxLocalSlots must be 1..256.");
+        await RecoverRetainedManifestsAsync(stoppingToken);
         logger.LogInformation("Runner {RunnerId} started with {Slots} local slots and {Manifests} retained manifests.", state.RunnerId, maxLocal, Directory.GetFiles(state.ManifestsDirectory, "*.json").Length);
         using var backgroundStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var heartbeat = HeartbeatLoopAsync(backgroundStop.Token);
@@ -46,6 +52,12 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, IEnume
                 try
                 {
                     await FlushAsync(stoppingToken);
+                    if (needsReconcile || !lastReachable)
+                    {
+                        await ReconcileWithApiAsync(stoppingToken);
+                        needsReconcile = false;
+                    }
+                    apiUnavailableSinceUtc = null;
                     if (active.Count < maxLocal)
                     {
                         var claimed = await api.PostAsync<ClaimWorkResponse>(ApiRoutes.ClaimWork,
@@ -67,9 +79,16 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, IEnume
                 {
                     if (lastReachable) logger.LogWarning("API/spool operation failed: {Error}. Work remains persisted.", ex.Message);
                     lastReachable = false;
+                    apiUnavailableSinceUtc ??= DateTimeOffset.UtcNow;
+                    needsReconcile = true;
+                    // Pause any queued/in-flight remote delivery while API is unreachable; local computation continues bounded below.
+                    foreach (var delivery in active.Values.Where(x => x.Claim.Work.Kind == WorkItemKind.Deliver))
+                        await delivery.CancelAsync();
                 }
+                var now = DateTimeOffset.UtcNow;
+                var outageExceeded = apiUnavailableSinceUtc is { } downSince && now - downSince >= TimeSpan.FromSeconds(timing.LeaseSeconds);
                 foreach (var work in active.Values)
-                    if (DateTimeOffset.UtcNow >= work.LeaseExpiresAtUtc) await work.CancelAsync();
+                    if (now >= work.LeaseExpiresAtUtc || outageExceeded) await work.CancelAsync();
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
         }
@@ -199,7 +218,102 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, IEnume
             { state.Reject(file); logger.LogWarning("Retained rejected event {EventId}: {Code}", item.SourceEventId, ex.Code); }
         }
     }
-    private Task SaveManifestAsync(Active running) => state.SaveManifestAsync(new(running.Claim, running.Status, running.Process, DateTimeOffset.UtcNow));
+    private Task SaveManifestAsync(Active running) => state.SaveManifestAsync(new(
+        running.Claim, running.Status, running.Process, DateTimeOffset.UtcNow,
+        running.Claim.Work.Generation, running.Status is RunStatus.Finished or RunStatus.Cancelled));
+
+    private async Task RecoverRetainedManifestsAsync(CancellationToken ct)
+    {
+        foreach (var file in Directory.EnumerateFiles(state.ManifestsDirectory, "*.json"))
+        {
+            WorkManifest manifest;
+            try { manifest = await state.ReadAsync<WorkManifest>(file, ct); }
+            catch (Exception ex) { logger.LogWarning("Corrupt manifest {File}: {Error}", Path.GetFileName(file), ex.Message); continue; }
+
+            var completionFile = Path.Combine(state.CompletionsDirectory, $"{manifest.Work.Work.Id}.json");
+            if (File.Exists(completionFile) || manifest.ProcessExitConfirmed) continue;
+
+            var alive = WindowsProcessHost.IsProcessAlive(manifest.Process);
+            var exitConfirmed = !alive;
+            if (alive)
+            {
+                var grace = TimeSpan.FromSeconds(Math.Max(5, manifest.Work.SettingsSnapshot.CancellationGraceSeconds));
+                exitConfirmed = await WindowsProcessHost.TryTerminateProcessTreeAsync(manifest.Process, grace, ct);
+            }
+
+            if (exitConfirmed && manifest.Work.Work.TaskId is { } tid && manifest.Work.Work.RunId is { } rid)
+                await TryReleaseLocalWorkspaceMetadataAsync(tid, rid, Math.Max(1, manifest.WorkspaceGeneration > 0 ? manifest.WorkspaceGeneration : manifest.Work.Work.Generation), ct);
+
+            await state.AppendEventAsync(Event(manifest.Work, "runner.crashed_reconciled",
+                new { workItemId = manifest.Work.Work.Id, exitConfirmed, previousPid = manifest.Process?.ProcessId }), ct);
+            await state.SaveManifestAsync(manifest with
+            {
+                Status = RunStatus.Interrupted,
+                ProcessExitConfirmed = exitConfirmed,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            }, ct);
+        }
+    }
+
+    private async Task TryReleaseLocalWorkspaceMetadataAsync(Guid taskId, Guid runId, int generation, CancellationToken ct)
+    {
+        var metadata = Path.Combine(paths.Workspaces, taskId.ToString("N"), $"g{generation}", "workspace.json");
+        if (!File.Exists(metadata)) return;
+        try
+        {
+            var local = await state.ReadAsync<WorkspaceManifest>(metadata, ct);
+            if (local.OwningRunId == runId)
+                await WorkspaceManager.WriteAtomicAsync(metadata, local with { OwningRunId = null, UpdatedAtUtc = DateTimeOffset.UtcNow }, ct);
+        }
+        catch (Exception ex) { logger.LogWarning("Could not update local workspace metadata {Path}: {Error}", metadata, ex.Message); }
+    }
+
+    private async Task ReconcileWithApiAsync(CancellationToken ct)
+    {
+        var reports = new List<RunnerManifestReportDto>();
+        var filesByWorkId = new Dictionary<Guid, string>();
+        foreach (var file in Directory.EnumerateFiles(state.ManifestsDirectory, "*.json"))
+        {
+            try
+            {
+                var manifest = await state.ReadAsync<WorkManifest>(file, ct);
+                var alive = WindowsProcessHost.IsProcessAlive(manifest.Process);
+                var confirmed = manifest.ProcessExitConfirmed || (!alive && manifest.Status == RunStatus.Interrupted);
+                filesByWorkId[manifest.Work.Work.Id] = file;
+                reports.Add(new(manifest.Work.Lease, manifest.Status, manifest.Work.Work.TaskId, manifest.Work.Work.RunId,
+                    manifest.WorkspaceGeneration > 0 ? manifest.WorkspaceGeneration : manifest.Work.Work.Generation,
+                    confirmed, alive, manifest.UpdatedAtUtc));
+            }
+            catch { }
+        }
+        if (reports.Count == 0) return;
+
+        var res = await api.ReconcileAsync(new(state.RunnerId, [.. reports]), ct);
+        foreach (var decision in res.Decisions)
+        {
+            if (decision.KeepRunning)
+            {
+                if (active.TryGetValue(decision.WorkItemId, out var live))
+                {
+                    if (decision.LeaseExpiresAtUtc is { } exp) live.LeaseExpiresAtUtc = exp;
+                    if (decision.CancelWork) await live.CancelAsync();
+                }
+                continue;
+            }
+
+            if (active.TryGetValue(decision.WorkItemId, out var stale))
+            {
+                await stale.CancelAsync();
+            }
+            else if (filesByWorkId.TryGetValue(decision.WorkItemId, out var file) && File.Exists(file))
+            {
+                var manifest = await state.ReadAsync<WorkManifest>(file, ct);
+                if (!WindowsProcessHost.IsProcessAlive(manifest.Process))
+                    state.RemoveManifest(decision.WorkItemId);
+            }
+        }
+    }
+
     private static RunnerEventDto Event(ClaimedWorkDto work, string type, object payload) => new(Guid.NewGuid(), work.Lease, work.Work.TaskId, work.Work.RunId, type,
         JsonSerializer.SerializeToElement(payload, ContractJson.Create()), false, DateTimeOffset.UtcNow);
 }

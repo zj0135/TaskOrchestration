@@ -152,6 +152,12 @@ export interface ClaimedWorkDto {
   settingsSnapshot: RuntimeSettingsDto
 }
 
+export interface CleanupSummaryDto {
+  cleanedWorkspaces: number
+  skippedWorkspaces: number
+  cleanedAttachments: number
+}
+
 export interface CommandSpec {
   executable: string
   arguments: Array<string>
@@ -298,6 +304,8 @@ export interface ExecuteWork {
   existingBaseRevision: string | null
   previousActiveElapsedMilliseconds: number
   handoffSummary: string | null
+  restoreFromArtifactId: string | null
+  uncertainInputNotes: Array<string> | null
 }
 
 export interface ExecutionReportDto {
@@ -401,6 +409,23 @@ export interface ProjectDto {
   version: number
 }
 
+export interface ReconcileDecisionDto {
+  workItemId: string
+  keepRunning: boolean
+  cancelWork: boolean
+  leaseExpiresAtUtc: string | null
+  reason: string | null
+}
+
+export interface ReconcileRunnerRequest {
+  runnerId: string
+  manifests: Array<RunnerManifestReportDto>
+}
+
+export interface ReconcileRunnerResponse {
+  decisions: Array<ReconcileDecisionDto>
+}
+
 export interface ReleaseWorkspaceRequest {
   lease: LeaseReference
   runId: string
@@ -493,6 +518,17 @@ export interface RunnerHeartbeatResponse {
   serverTimeUtc: string
 }
 
+export interface RunnerManifestReportDto {
+  lease: LeaseReference
+  status: RunStatus
+  taskId: string | null
+  runId: string | null
+  workspaceGeneration: number
+  processExitConfirmed: boolean
+  processAlive: boolean
+  updatedAtUtc: string
+}
+
 export interface RuntimeSettingsDto {
   maxConcurrentRuns: number
   dispatcherReservedSlots: number
@@ -515,6 +551,7 @@ export interface RuntimeStatusDto {
   queuedWorkCount: number
   activeTaskIds: Array<string>
   storage: StorageUsageDto
+  tools: Array<ToolDiagnosticDto> | null
 }
 
 export interface SaveConfigurationRequest<T> {
@@ -682,6 +719,12 @@ export interface TaskValidationLimitsDto {
   attachmentMaxBytes: string
 }
 
+export interface ToolDiagnosticDto {
+  name: string
+  available: boolean
+  detail: string
+}
+
 export interface UpdateRunStateRequest {
   lease: LeaseReference
   sessionId: string | null
@@ -754,6 +797,8 @@ export interface WorkspaceCheckoutDto {
   taskBranch: string | null
   dependencies: Array<WorkspaceDependencyDto>
 }
+
+export type WorkspaceCleanupStatus = 'Active' | 'PendingCleanup' | 'Cleaned' | 'Skipped'
 
 export interface WorkspaceDependencyDto {
   path: string

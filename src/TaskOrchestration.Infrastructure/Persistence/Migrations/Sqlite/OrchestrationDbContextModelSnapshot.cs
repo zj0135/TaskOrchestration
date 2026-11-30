@@ -617,6 +617,16 @@ namespace TaskOrchestration.Infrastructure.Persistence.Migrations.Sqlite
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("CleanedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("CleanupMessage")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CleanupStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
                     b.Property<long>("CreatedAtUtc")
                         .HasColumnType("INTEGER");
 

@@ -40,6 +40,7 @@ public static class ApiRoutes
     public const string Operations = "/api/operations/{id:guid}";
     public const string RuntimeSettings = "/api/settings/runtime";
     public const string RuntimeStatus = "/api/runtime/status";
+    public const string CleanupWorkspaces = "/api/runtime/cleanup";
     public const string Tasks = "/api/tasks";
     public const string TaskLimits = "/api/tasks/limits";
     public const string Task = "/api/tasks/{id:guid}";
@@ -72,4 +73,6 @@ public static class ApiRoutes
     public const string ReleaseWorkspace = "/api/runner/workspaces/{id:guid}/release";
     public const string UpdateRunState = "/api/runner/runs/{id:guid}/state";
     public const string RunnerAttachmentContent = "/api/runner/attachments/{id:guid}/content";
+    public const string RunnerArtifactContent = "/api/runner/artifacts/{id:guid}/content";
+    public const string ReconcileRunner = "/api/runner/reconcile";
 }

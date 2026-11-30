@@ -5,7 +5,8 @@ using TaskOrchestration.Infrastructure.Configuration;
 
 namespace TaskOrchestration.Runner;
 
-public sealed record WorkManifest(ClaimedWorkDto Work, RunStatus Status, ProcessIdentity? Process, DateTimeOffset UpdatedAtUtc);
+public sealed record WorkManifest(ClaimedWorkDto Work, RunStatus Status, ProcessIdentity? Process, DateTimeOffset UpdatedAtUtc,
+    int WorkspaceGeneration = 0, bool ProcessExitConfirmed = false);
 public sealed class RunnerState : IDisposable
 {
     private readonly FileStream ownerLock;

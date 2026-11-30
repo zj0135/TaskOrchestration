@@ -18,6 +18,8 @@ public static class ConfigurationEndpoints
         app.MapGet(ApiRoutes.RuntimeSettings, (ConfigurationService service, CancellationToken ct) => service.RuntimeAsync(ct));
         app.MapPut(ApiRoutes.RuntimeSettings, (SaveConfigurationRequest<RuntimeSettingsDto> request, ConfigurationService service, CancellationToken ct) => service.SaveRuntimeAsync(request, ct));
         app.MapGet(ApiRoutes.RuntimeStatus, (RuntimeStatusService service, CancellationToken ct) => service.ReadAsync(ct));
+        app.MapPost(ApiRoutes.CleanupWorkspaces, (WorkspaceCleanupService cleanup, CancellationToken ct) =>
+            cleanup.RunAsync(respectAutoSetting: false, ct: ct));
         app.MapPost(ApiRoutes.AgentProbe, async (Guid id, StartOperationRequest request, WorkQueue queue, CancellationToken ct) =>
         { var result = await queue.StartProbeAsync(id, request, ct); return Results.Accepted($"/api/operations/{result.Id}", new { operationId = result.Id }); });
         app.MapGet("/api/agent-profiles/{id:guid}/probe", (Guid id, ConfigurationService service, CancellationToken ct) => service.LastProbeAsync(id, ct));

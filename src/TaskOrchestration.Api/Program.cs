@@ -1,11 +1,19 @@
 using TaskOrchestration.Core.Contracts;
 using TaskOrchestration.Infrastructure.Configuration;
 using TaskOrchestration.Infrastructure.Persistence;
+using TaskOrchestration.Infrastructure.Repositories;
+using TaskOrchestration.Api;
 using TaskOrchestration.Api.Endpoints;
 using TaskOrchestration.Api.BackgroundServices;
 using TaskOrchestration.Api.Hubs;
 
 var builder = WebApplication.CreateBuilder(args);
+if (args.Length > 0 && args[0] is "backup" or "restore" or "verify-data")
+{
+    var exitCode = await BackupCli.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath);
+    Environment.Exit(exitCode);
+    return;
+}
 builder.Services.ConfigureHttpJsonOptions(options => ContractJson.Configure(options.SerializerOptions));
 builder.Services.AddSignalR().AddJsonProtocol(options => ContractJson.Configure(options.PayloadSerializerOptions));
 builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = context =>
@@ -28,7 +36,9 @@ builder.Services.AddSingleton<WorkspaceRegistry>();
 builder.Services.AddSingleton<AttachmentService>();
 builder.Services.AddSingleton<ArtifactService>();
 builder.Services.AddSingleton<TaskService>();
+builder.Services.AddSingleton(builder.Configuration.GetSection("Repositories").Get<RepositoryOptions>() ?? new());
 builder.Services.AddSingleton<RuntimeStatusService>();
+builder.Services.AddSingleton<WorkspaceCleanupService>();
 builder.Services.AddHostedService<QueueMaintenance>();
 builder.Services.AddExceptionHandler<DomainExceptionHandler>();
 

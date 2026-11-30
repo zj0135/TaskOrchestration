@@ -417,26 +417,62 @@ internal static class OrchestrationWorkPlanner
             .Where(x => x.TaskId == task.Id && x.DeliveryStatus == InputDeliveryStatus.Pending)
             .OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
             .Select(TaskProjection.ToInputDto).ToArray();
+        var uncertainInputs = (await db.TaskInputs.AsNoTracking()
+            .Where(x => x.TaskId == task.Id && x.RequirementVersion == task.RequirementVersion && x.DeliveryStatus == InputDeliveryStatus.Uncertain)
+            .OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
+            .Select(x => $"输入({x.CreatedAtUtc:HH:mm:ss})：{TruncateText(x.Content, 300)}").ToArray();
         var attachments = (await db.Attachments.AsNoTracking().Where(x => x.TaskId == task.Id).OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
             .Select(TaskProjection.ToAttachmentDto).ToArray();
-        var workspace = await db.Workspaces.AsNoTracking()
-            .Where(x => x.TaskId == task.Id && x.State == "Ready" && x.OwningRunId == null && x.RepositoryReferenceJson == task.SourceBranchJson)
-            .OrderByDescending(x => x.Generation).FirstOrDefaultAsync(ct);
+        var workspaces = await db.Workspaces.AsNoTracking()
+            .Where(x => x.TaskId == task.Id)
+            .OrderByDescending(x => x.Generation).ToListAsync(ct);
+        var maxWsGen = workspaces.Select(x => (int?)x.Generation).Max() ?? 0;
+        var hasUnconfirmedOwner = workspaces.Any(x => x.OwningRunId != null);
+        var workspace = workspaces.FirstOrDefault(x =>
+            x.State == "Ready" && x.OwningRunId == null && x.CleanupStatus == WorkspaceCleanupStatus.Active &&
+            x.RepositoryReferenceJson == task.SourceBranchJson && Directory.Exists(x.Path));
         var previousRun = await db.Runs.AsNoTracking()
             .Where(x => x.TaskId == task.Id && x.Role == AgentRole.Worker)
             .OrderByDescending(x => x.Attempt).FirstOrDefaultAsync(ct);
         var canReuseWorkspace = workspace is not null && MatchesProjectVersion(previousRun, project.Version);
-        var elapsed = resumeWaitingRun && previousRun is not null ? previousRun.ActiveElapsedMilliseconds : 0L;
+        Guid? restoreFromArtifactId = null;
+        string? restoreBaseRevision = null;
+        var effectiveGeneration = Math.Max(1, generation);
+        if (!canReuseWorkspace)
+        {
+            effectiveGeneration = Math.Max(effectiveGeneration, maxWsGen + 1);
+            var latestChangeSet = await db.Artifacts.AsNoTracking()
+                .Where(x => x.TaskId == task.Id && x.Kind == ArtifactKind.ChangeSet)
+                .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+            if (latestChangeSet is not null && File.Exists(latestChangeSet.Path))
+            {
+                restoreFromArtifactId = latestChangeSet.Id;
+                restoreBaseRevision = latestChangeSet.Revision;
+            }
+        }
+        var sameReqRecovery = previousRun is not null && previousRun.RequirementVersion == task.RequirementVersion &&
+            previousRun.Status is RunStatus.Interrupted or RunStatus.Cancelling;
+        var elapsed = (resumeWaitingRun || sameReqRecovery) && previousRun is not null ? previousRun.ActiveElapsedMilliseconds : 0L;
+        var handoff = task.WaitingReason;
+        if (hasUnconfirmedOwner)
+            handoff = string.IsNullOrWhiteSpace(handoff)
+                ? "前次运行退出状态尚未完全确认，已安全隔离至新工作区代次继续执行。"
+                : $"{handoff}\n（注意：前次运行退出状态未确认，已隔离至新工作区代次。）";
         var payload = JsonData.Element(new ExecuteWork(TaskProjection.ToTaskDto(task), project, worker, pendingInputs, attachments,
-            resumeWaitingRun ? previousRun?.SessionId : null,
+            resumeWaitingRun || sameReqRecovery ? previousRun?.SessionId : null,
             canReuseWorkspace ? workspace!.Id : null,
             canReuseWorkspace ? workspace!.Generation : null,
-            canReuseWorkspace ? workspace!.BaseRevision : null,
+            canReuseWorkspace ? workspace!.BaseRevision : restoreBaseRevision,
             elapsed,
-            task.WaitingReason));
+            handoff,
+            restoreFromArtifactId,
+            uncertainInputs.Length > 0 ? uncertainInputs : null));
         return new WorkPlan(WorkItemKind.Execute, $"execute:{task.Id}:{idempotencySuffix}", payload,
-            TaskId: task.Id, AgentProfileId: worker.Id, ProjectId: project.Id, Generation: Math.Max(1, generation));
+            TaskId: task.Id, AgentProfileId: worker.Id, ProjectId: project.Id, Generation: effectiveGeneration);
     }
+
+    private static string TruncateText(string text, int max) =>
+        string.IsNullOrEmpty(text) || text.Length <= max ? text : text[..max] + "…";
 
     public static WorkPlan BuildDeliverPlan(TaskRecord task, ProjectDto project, Guid artifactId, int workspaceGeneration,
         string baseRevision, bool inspectOnly, string? completionSummary)

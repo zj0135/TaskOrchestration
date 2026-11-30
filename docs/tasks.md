@@ -414,7 +414,7 @@
 
 ### T-031 API 重启对账与事件补传
 
-- [ ] 完成 T-031
+- [x] 完成 T-031
 
 依赖：T-021、T-022、T-028、T-029。设计参考：第 9.3、10 节。
 
@@ -426,7 +426,7 @@
 
 ### T-032 Runner/Agent 故障恢复与租约核查
 
-- [ ] 完成 T-032
+- [x] 完成 T-032
 
 依赖：T-005、T-021、T-031。设计参考：第 7.4、10.3 节。
 
@@ -438,7 +438,7 @@
 
 ### T-033 工作区保留、自动清理与重试恢复
 
-- [ ] 完成 T-033
+- [x] 完成 T-033
 
 依赖：T-013、T-017、T-026、T-032。设计参考：第 4.4、8.5 节。
 
@@ -450,7 +450,7 @@
 
 ### T-034 备份恢复与诊断说明
 
-- [ ] 完成 T-034
+- [x] 完成 T-034
 
 依赖：T-006、T-026、T-033。设计参考：第 9.4、13 节。
 
@@ -559,5 +559,9 @@
 | T-028 | 已完成 | GitRepositoryAdapter DeliverAsync/InspectDeliveryAsync、DeliverHandler、目标级串行化与稳定交付幂等键 | bare 远端推送分支、重复交付幂等、共享分支 rebase+重验证、冲突中止保护与目标串行化 | 绝不使用 `--force`；异常失败进入 Uncertain 并提供远端 log 核实入口 |
 | T-029 | 已完成 | SvnRepositoryAdapter DeliverAsync/InspectDeliveryAsync、自动添加新文件、冲突保留、重验证提交与 log 核实 | 真实 svnadmin 仓库增删改+属性+二进制提交、非冲突并发 update+重验证、同文件冲突拦截 | 远端结果不明时不盲目重提，支持通过 svn log 核实交付标识 |
 | T-030 | 已完成 | ArtifactView (P-04 三栏成果页、Diff 切换、下载、继续修改、Git/SVN 交付与核实)、TaskDetailView 变更/验证页签补全 | Playwright Edge 全流程（Git/SVN 验证与未配置确认、P-04 Diff/下载/推送/继续修改旧成果防误交、1672/1440/1280 零溢出） | 所有核心路径与 0 控制台/HTTP 错误实测通过 |
+| T-031 | 已完成 | API 启动/重连对账端点 (`POST /api/runner/reconcile`)、QueueMaintenance 启动扫库、Runner 服务中断本地有界执行与新远端交付暂停、spool 来源去重确认 | 真实 API 重启期间运行任务对账保持 Run 唯一、断网暂停交付不触碰远端、事件重放去重测试 | 重启不触发重复 Run；超时失联转为可恢复中断状态 |
+| T-032 | 已完成 | WindowsProcessHost PID+StartTime 进程校验与树终止、Runner 启动遗留清单回收、过期租约与未确认工作区代次隔离、`Uncertain` 输入提示与 `handoff/` 写入 | 假回收 PID 拒绝、过期 Token 拦截、崩溃转 `Interrupted`/`Uncertain`、累计活跃耗时保留测试 | 未确认进程退出前不重用目录；恢复不回零运行时限 |
+| T-033 | 已完成 | AddWorkspaceCleanupTracking 迁移、WorkspaceCleanupService（两阶段标记回收、失败未保留工作区保护、未绑定附件过期回收）、已清理工作区按 ChangeSet ZIP 恢复 | 保留天数前不误删、失败脏工作区保留跳过、已清理任务 `Continue`/重试跨代次从成果 ZIP 重建工作区 | 运行/待输入/待交付/交付待核实/取消均受保护不清理 |
+| T-034 | 已完成 | BackupService（SQLite Online Backup API + 附件/成果/工作区快照 + 跨目录路径重映射与全量 SHA-256 核验）、BackupCli、`backup.ps1`/`restore.ps1`、[诊断手册](diagnostics-v1.md)、P-07 环境诊断与手动清理 | 热写下在线备份、恢复至新目录核对任务/事件计数与文件校验、无 Runner/CLI 只读历史浏览测试 | 首版只维护 SQLite；无 Agent 恢复机明确展示工具不可用 |
 
-M0 已提交本地 Git：`1acf88e`；M1 已提交：`4fd2d5d`；M2 已提交：`a5ee1c3`；M3 已提交：`f325371`。M4 实现留在工作区。测试、验证脚本、原始报告、下载工具和运行产物不进入 Git。下一步为 M5：T-031～T-034 恢复、保留与备份。
+M0 已提交本地 Git：`1acf88e`；M1 已提交：`4fd2d5d`；M2 已提交：`a5ee1c3`；M3 已提交：`f325371`；M4 已提交：`ed44fb5`。M5 实现留在工作区。测试、验证脚本、原始报告、下载工具和运行产物不进入 Git。下一步为 M6：T-035～T-037 联调与发布准备。

@@ -117,6 +117,9 @@ public sealed class WorkspaceRecord : VersionedRecord
     public string BaseRevision { get; set; } = "";
     public Guid? OwningRunId { get; set; }
     public string State { get; set; } = "Preparing";
+    public WorkspaceCleanupStatus CleanupStatus { get; set; } = WorkspaceCleanupStatus.Active;
+    public DateTimeOffset? CleanedAtUtc { get; set; }
+    public string? CleanupMessage { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }
 }
 public sealed class TaskEventRecord
