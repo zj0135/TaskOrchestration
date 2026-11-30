@@ -26,6 +26,30 @@ public sealed class RunnerApiClient : IDisposable
         using var response = await http.GetAsync(route, ct);
         return await ReadAsync<WorkControlDto>(response, ct);
     }
+    public async Task PostNoContentAsync(string route, object request, CancellationToken ct)
+    {
+        using var response = await http.PostAsJsonAsync(route, request, json, ct);
+        if (!response.IsSuccessStatusCode) await ReadAsync<object>(response, ct);
+    }
+    public Task<WorkspaceReservationDto> ReserveWorkspaceAsync(ReserveWorkspaceRequest request, CancellationToken ct) =>
+        PostAsync<WorkspaceReservationDto>(ApiRoutes.ReserveWorkspace, request, ct);
+    public Task ReportWorkspacePreparedAsync(Guid workspaceId, ReportWorkspacePreparedRequest request, CancellationToken ct) =>
+        PostNoContentAsync($"/api/runner/workspaces/{workspaceId}/prepared", request, ct);
+    public Task ReleaseWorkspaceAsync(Guid workspaceId, ReleaseWorkspaceRequest request, CancellationToken ct) =>
+        PostNoContentAsync($"/api/runner/workspaces/{workspaceId}/release", request, ct);
+    public Task UpdateRunStateAsync(Guid runId, UpdateRunStateRequest request, CancellationToken ct) =>
+        PostNoContentAsync($"/api/runner/runs/{runId}/state", request, ct);
+    public Task AcknowledgeInputAsync(Guid workItemId, AcknowledgeInputRequest request, CancellationToken ct) =>
+        PostNoContentAsync($"/api/runner/work/{workItemId}/inputs/ack", request, ct);
+    public async Task DownloadAttachmentAsync(Guid attachmentId, string destinationPath, CancellationToken ct)
+    {
+        using var response = await http.GetAsync($"/api/runner/attachments/{attachmentId}/content", HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode) await ReadAsync<object>(response, ct);
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        await using var target = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        await source.CopyToAsync(target, ct);
+    }
     private async Task<T> ReadAsync<T>(HttpResponseMessage response, CancellationToken ct)
     {
         if (!response.IsSuccessStatusCode)

@@ -1,4 +1,4 @@
-import type { HealthResponse } from './contracts.generated'
+import type { AttachmentDto, HealthResponse } from './contracts.generated'
 
 export class ApiFailure extends Error {
   constructor(
@@ -58,6 +58,25 @@ export function mutation() {
     previous = ''
     return result
   }
+}
+
+export async function uploadAttachment(file: File): Promise<AttachmentDto> {
+  const form = new FormData()
+  form.append('file', file)
+  const response = await fetch('/api/attachments', {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(60000),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new ApiFailure(
+      error.detail || `上传失败（HTTP ${response.status}）`,
+      response.status,
+      error.code || 'upload_failed',
+    )
+  }
+  return response.json() as Promise<AttachmentDto>
 }
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {

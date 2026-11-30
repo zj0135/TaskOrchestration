@@ -9,14 +9,26 @@ const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', redirect: '/tasks' },
-    { path: '/tasks', name: 'tasks', component: TaskPlaceholderView },
-    { path: '/tasks/new', name: 'task-new', component: TaskPlaceholderView },
+    {
+      path: '/tasks',
+      name: 'tasks',
+      component: () => import('./views/TaskBoardView.vue'),
+    },
+    {
+      path: '/tasks/new',
+      name: 'task-new',
+      component: () => import('./views/TaskCreateView.vue'),
+    },
     {
       path: '/tasks/:id/artifacts/:artifactId',
       name: 'artifact',
       component: TaskPlaceholderView,
     },
-    { path: '/tasks/:id', name: 'task', component: TaskPlaceholderView },
+    {
+      path: '/tasks/:id',
+      name: 'task',
+      component: () => import('./views/TaskDetailView.vue'),
+    },
     { path: '/settings', redirect: '/settings/projects' },
     {
       path: '/settings/projects',

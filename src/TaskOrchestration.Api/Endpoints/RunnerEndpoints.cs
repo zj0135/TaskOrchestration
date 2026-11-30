@@ -1,5 +1,7 @@
+using TaskOrchestration.Core.Abstractions;
 using TaskOrchestration.Core.Contracts;
 using TaskOrchestration.Infrastructure.Persistence;
+using TaskOrchestration.Infrastructure.Workspaces;
 
 namespace TaskOrchestration.Api.Endpoints;
 
@@ -21,6 +23,37 @@ public static class RunnerEndpoints
             if (id != request.Lease.WorkItemId) throw new DomainException("validation_failed", "Route and work id must match.");
             await queue.AcknowledgeInputAsync(request, ct);
             return Results.NoContent();
+        });
+        app.MapPost(ApiRoutes.ReserveWorkspace, async (ReserveWorkspaceRequest request, WorkQueue queue, WorkspaceRegistry registry, CancellationToken ct) =>
+        {
+            await queue.EnsureValidLeaseAsync(request.Lease, ct);
+            var row = await registry.ReserveAsync(new(request.TaskId, request.RunId, request.Generation, request.Project, request.Branch, request.BaseRevision, request.Context), ct);
+            return new WorkspaceReservationDto(row.Id, row.Generation, row.Path, row.State);
+        });
+        app.MapPost(ApiRoutes.PreparedWorkspace, async (Guid id, ReportWorkspacePreparedRequest request, WorkQueue queue, WorkspaceRegistry registry, CancellationToken ct) =>
+        {
+            await queue.EnsureValidLeaseAsync(request.Lease, ct);
+            var checkout = new RepositoryCheckout(request.Checkout.Branch, request.Checkout.Revision, request.Checkout.TaskBranch,
+                request.Checkout.Dependencies.Select(d => new RepositoryDependency(d.Path, d.Location, d.Revision)).ToArray());
+            await registry.ReportPreparedAsync(id, new(request.TaskId, request.OwningRunId, request.Generation, request.ProjectVersion,
+                request.BaseRevision, request.Branch, request.State, checkout, request.UpdatedAtUtc), ct);
+            return Results.NoContent();
+        });
+        app.MapPost(ApiRoutes.ReleaseWorkspace, async (Guid id, ReleaseWorkspaceRequest request, WorkQueue queue, WorkspaceRegistry registry, CancellationToken ct) =>
+        {
+            await queue.EnsureValidLeaseAsync(request.Lease, ct);
+            await registry.ReleaseAsync(id, request.RunId, request.ProcessExitConfirmed, ct);
+            return Results.NoContent();
+        });
+        app.MapPost(ApiRoutes.UpdateRunState, async (Guid id, UpdateRunStateRequest request, WorkQueue queue, CancellationToken ct) =>
+        {
+            await queue.UpdateRunStateAsync(id, request, ct);
+            return Results.NoContent();
+        });
+        app.MapGet(ApiRoutes.RunnerAttachmentContent, async (Guid id, AttachmentService attachments, CancellationToken ct) =>
+        {
+            var (metadata, path) = await attachments.OpenAsync(id, ct);
+            return Results.File(path, metadata.ContentType, metadata.Name);
         });
     }
 }

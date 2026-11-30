@@ -16,6 +16,8 @@ builder.Services.AddSingleton<IProcessHost, WindowsProcessHost>();
 builder.Services.AddSingleton<IWorkHandler, AgentProbeHandler>();
 builder.Services.AddSingleton(builder.Configuration.GetSection("Repositories").Get<RepositoryOptions>() ?? new());
 builder.Services.AddSingleton<IWorkHandler, BranchQueryHandler>();
+builder.Services.AddSingleton<IWorkHandler, DispatchHandler>();
+builder.Services.AddSingleton<IWorkHandler, ExecuteHandler>();
 builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(45));
 builder.Services.AddHostedService<RunnerService>();
 await builder.Build().RunAsync();

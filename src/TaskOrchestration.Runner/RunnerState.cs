@@ -10,6 +10,7 @@ public sealed class RunnerState : IDisposable
 {
     private readonly FileStream ownerLock;
     private readonly JsonSerializerOptions json = ContractJson.Create();
+    private long eventSequence;
     public string RunnerId { get; }
     public string EventsDirectory { get; }
     public string CompletionsDirectory { get; }
@@ -33,7 +34,12 @@ public sealed class RunnerState : IDisposable
         catch { ownerLock.Dispose(); throw; }
     }
     public Task SaveManifestAsync(WorkManifest value, CancellationToken ct = default) => WriteAsync(Path.Combine(ManifestsDirectory, $"{value.Work.Work.Id}.json"), value, ct);
-    public Task AppendEventAsync(RunnerEventDto value, CancellationToken ct = default) => WriteAsync(Path.Combine(EventsDirectory, $"{value.SourceEventId}.json"), value, ct);
+    public Task AppendEventAsync(RunnerEventDto value, CancellationToken ct = default)
+    {
+        var seq = Interlocked.Increment(ref eventSequence);
+        var name = $"{value.OccurredAtUtc.UtcTicks:D20}-{seq:D6}-{value.SourceEventId:N}.json";
+        return WriteAsync(Path.Combine(EventsDirectory, name), value, ct);
+    }
     public Task SaveCompletionAsync(CompleteWorkRequest value, CancellationToken ct = default) => WriteAsync(Path.Combine(CompletionsDirectory, $"{value.Lease.WorkItemId}.json"), value, ct);
     public async Task<T> ReadAsync<T>(string path, CancellationToken ct) => JsonSerializer.Deserialize<T>(await File.ReadAllTextAsync(path, ct), json) ?? throw new InvalidDataException($"Invalid spool entry {Path.GetFileName(path)}.");
     public void RemoveManifest(Guid id) => File.Delete(Path.Combine(ManifestsDirectory, $"{id}.json"));

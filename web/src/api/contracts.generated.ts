@@ -109,7 +109,7 @@ export type BoardColumn = 'Unassigned' | 'Queued' | 'Running' | 'WaitingInput' |
 export interface BoardColumnDto {
   column: BoardColumn
   totalCount: number
-  items: Array<TaskDto>
+  items: Array<TaskCardDto>
   nextCursor: string | null
 }
 
@@ -210,10 +210,64 @@ export interface DeliverySettings {
 
 export type DeliveryStatus = 'None' | 'Pending' | 'InProgress' | 'Uncertain' | 'Succeeded' | 'Failed'
 
+export interface DispatchResult {
+  selectedAgentProfileId: string | null
+  reason: string | null
+  question: string | null
+  sessionId: string | null
+  rawOutput: string | null
+}
+
+export interface DispatchWork {
+  task: TaskDto
+  project: ProjectDto
+  dispatcherAgent: AgentProfileDto
+  candidateWorkers: Array<AgentProfileDto>
+  inputs: Array<TaskInputDto>
+  attachments: Array<AttachmentDto>
+}
+
 export interface EventPage {
   items: Array<TaskEventDto>
   nextCursor: string | null
   hasMore: boolean
+}
+
+export type ExecuteOutcome = 'ReadyForValidation' | 'WaitingInput' | 'Failed'
+
+export interface ExecuteResult {
+  outcome: ExecuteOutcome
+  summary: string | null
+  question: string | null
+  sessionId: string | null
+  workspaceId: string | null
+  workspaceGeneration: number | null
+  baseRevision: string | null
+  activeElapsedMilliseconds: number
+  report: ExecutionReportDto | null
+}
+
+export interface ExecuteWork {
+  task: TaskDto
+  project: ProjectDto
+  workerAgent: AgentProfileDto
+  pendingInputs: Array<TaskInputDto>
+  attachments: Array<AttachmentDto>
+  previousSessionId: string | null
+  existingWorkspaceId: string | null
+  existingGeneration: number | null
+  existingBaseRevision: string | null
+  previousActiveElapsedMilliseconds: number
+  handoffSummary: string | null
+}
+
+export interface ExecutionReportDto {
+  outcome: string
+  summary: string
+  artifacts: Array<string>
+  validation: Array<string>
+  blockers: Array<string>
+  question: string | null
 }
 
 export interface FileChangeDto {
@@ -261,7 +315,7 @@ export interface PageRequest {
 }
 
 export interface PageResponse<T> {
-  items: Array<T | null>
+  items: Array<T>
   page: number
   pageSize: number
   totalCount: number
@@ -285,6 +339,12 @@ export interface ProjectDto {
   version: number
 }
 
+export interface ReleaseWorkspaceRequest {
+  lease: LeaseReference
+  runId: string
+  processExitConfirmed: boolean
+}
+
 export interface ReportEventsRequest {
   events: Array<RunnerEventDto>
 }
@@ -293,7 +353,31 @@ export interface ReportEventsResponse {
   acknowledgedSourceEventIds: Array<string>
 }
 
+export interface ReportWorkspacePreparedRequest {
+  lease: LeaseReference
+  taskId: string
+  owningRunId: string | null
+  generation: number
+  projectVersion: number
+  baseRevision: string
+  branch: BranchReference
+  state: string
+  checkout: WorkspaceCheckoutDto
+  updatedAtUtc: string
+}
+
 export type RepositoryType = 'Git' | 'Svn'
+
+export interface ReserveWorkspaceRequest {
+  lease: LeaseReference
+  taskId: string
+  runId: string
+  generation: number
+  project: ProjectDto
+  branch: BranchReference
+  baseRevision: string
+  context: string
+}
 
 export interface RunDto {
   id: string
@@ -407,6 +491,8 @@ export type TaskAction = 'AddInput' | 'Cancel' | 'Retry' | 'Deliver' | 'Continue
 
 export interface TaskBoardDto {
   columns: Array<BoardColumnDto>
+  failedCount: number
+  cancelledCount: number
 }
 
 export interface TaskCardDto {
@@ -428,8 +514,23 @@ export interface TaskCardDto {
   version: number
 }
 
+export interface TaskChangesDto {
+  taskId: string
+  artifactId: string | null
+  changes: Array<FileChangeDto>
+  addedLines: number
+  deletedLines: number
+  summary: string | null
+}
+
 export interface TaskDetailDto {
   task: TaskDto
+  projectName: string
+  repositoryType: RepositoryType
+  selectedAgentName: string | null
+  displayStage: string
+  attachments: Array<AttachmentDto>
+  inputs: Array<TaskInputDto>
   eventCursor: string | null
   currentArtifactId: string | null
   validationSummary: string | null
@@ -496,6 +597,42 @@ export interface TaskMutationRequest {
 
 export type TaskStatus = 'Submitted' | 'Dispatching' | 'Queued' | 'Running' | 'WaitingInput' | 'Verifying' | 'Ready' | 'Delivering' | 'Completed' | 'Failed' | 'Cancelled'
 
+export interface TaskValidationDto {
+  taskId: string
+  artifactId: string | null
+  requirementVersion: number
+  configured: boolean
+  status: string
+  commands: Array<ValidationCommandResultDto>
+  message: string | null
+}
+
+export interface TaskValidationLimitsDto {
+  titleMaxLength: number
+  descriptionMaxLength: number
+  acceptanceCriteriaMaxLength: number
+  inputMaxLength: number
+  attachmentMaxBytes: string
+}
+
+export interface UpdateRunStateRequest {
+  lease: LeaseReference
+  sessionId: string | null
+  status: RunStatus | null
+  activeElapsedMilliseconds: number | null
+  workspaceId: string | null
+  baseRevision: string | null
+}
+
+export interface ValidationCommandResultDto {
+  executable: string
+  arguments: Array<string>
+  exitCode: number
+  durationMilliseconds: number
+  output: string
+  truncated: boolean
+}
+
 export interface WorkControlDto {
   leaseValid: boolean
   cancellationRequested: boolean
@@ -520,3 +657,23 @@ export interface WorkItemDto {
 export type WorkItemKind = 'Dispatch' | 'Execute' | 'Validate' | 'Deliver' | 'QueryBranches' | 'ProbeAgent'
 
 export type WorkItemStatus = 'Pending' | 'Leased' | 'Running' | 'Succeeded' | 'Failed' | 'Cancelled' | 'Reconciling'
+
+export interface WorkspaceCheckoutDto {
+  branch: BranchReference
+  revision: string
+  taskBranch: string | null
+  dependencies: Array<WorkspaceDependencyDto>
+}
+
+export interface WorkspaceDependencyDto {
+  path: string
+  location: string
+  revision: string
+}
+
+export interface WorkspaceReservationDto {
+  workspaceId: string
+  generation: number
+  path: string
+  state: string
+}

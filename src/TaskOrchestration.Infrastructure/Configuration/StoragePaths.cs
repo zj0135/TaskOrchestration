@@ -2,6 +2,7 @@ namespace TaskOrchestration.Infrastructure.Configuration;
 
 public sealed record StoragePaths(string Root, string Database, string Workspaces, string Artifacts, string Spool)
 {
+    public string Attachments => Path.Combine(Root, "attachments");
     public static StoragePaths Create(string configuredRoot, string contentRoot)
     {
         var root = Path.GetFullPath(configuredRoot, contentRoot);

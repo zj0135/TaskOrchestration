@@ -3,9 +3,11 @@ using TaskOrchestration.Infrastructure.Configuration;
 using TaskOrchestration.Infrastructure.Persistence;
 using TaskOrchestration.Api.Endpoints;
 using TaskOrchestration.Api.BackgroundServices;
+using TaskOrchestration.Api.Hubs;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.ConfigureHttpJsonOptions(options => ContractJson.Configure(options.SerializerOptions));
+builder.Services.AddSignalR().AddJsonProtocol(options => ContractJson.Configure(options.PayloadSerializerOptions));
 builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = context =>
 {
     context.ProblemDetails.Extensions.TryAdd("code", context.ProblemDetails.Status == 404 ? "not_found" : "server_error");
@@ -18,9 +20,13 @@ timing.Validate();
 builder.Services.AddSingleton(timing);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<DatabaseStore>();
+builder.Services.AddSingleton<ITaskEventNotifier, SignalRTaskEventNotifier>();
 builder.Services.AddSingleton<ConfigurationService>();
-builder.Services.AddSingleton<IWorkCompletionPolicy, DiagnosticCompletionPolicy>();
+builder.Services.AddSingleton<IWorkCompletionPolicy, OrchestrationCompletionPolicy>();
 builder.Services.AddSingleton<WorkQueue>();
+builder.Services.AddSingleton<WorkspaceRegistry>();
+builder.Services.AddSingleton<AttachmentService>();
+builder.Services.AddSingleton<TaskService>();
 builder.Services.AddSingleton<RuntimeStatusService>();
 builder.Services.AddHostedService<QueueMaintenance>();
 builder.Services.AddExceptionHandler<DomainExceptionHandler>();
@@ -32,7 +38,10 @@ app.UseExceptionHandler();
 app.UseStatusCodePages();
 app.MapGet(ApiRoutes.Health, () => new HealthResponse("ok", "TaskOrchestration.Api", "0.1.0", DateTimeOffset.UtcNow));
 app.MapConfigurationEndpoints();
+app.MapTaskEndpoints();
+app.MapAttachmentEndpoints();
 app.MapRunnerEndpoints();
+app.MapHub<TaskHub>(ApiRoutes.TaskHub);
 app.Run();
 
 public partial class Program;

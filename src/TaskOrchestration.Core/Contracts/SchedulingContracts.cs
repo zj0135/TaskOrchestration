@@ -3,6 +3,25 @@ namespace TaskOrchestration.Core.Contracts;
 public sealed record StartOperationRequest(Guid OperationId, int ExpectedVersion);
 public sealed record AgentProbeWork(AgentProfileDto Agent);
 public sealed record BranchQueryWork(ProjectDto Project);
+public sealed record DispatchWork(TaskDto Task, ProjectDto Project, AgentProfileDto DispatcherAgent, AgentProfileDto[] CandidateWorkers,
+    TaskInputDto[] Inputs, AttachmentDto[] Attachments);
+public sealed record DispatchResult(Guid? SelectedAgentProfileId, string? Reason, string? Question, string? SessionId, string? RawOutput);
+public sealed record ExecuteWork(TaskDto Task, ProjectDto Project, AgentProfileDto WorkerAgent, TaskInputDto[] PendingInputs,
+    AttachmentDto[] Attachments, string? PreviousSessionId, Guid? ExistingWorkspaceId, int? ExistingGeneration,
+    string? ExistingBaseRevision, long PreviousActiveElapsedMilliseconds, string? HandoffSummary);
+public sealed record ExecutionReportDto(string Outcome, string Summary, string[] Artifacts, string[] Validation, string[] Blockers, string? Question);
+public sealed record ExecuteResult(ExecuteOutcome Outcome, string? Summary, string? Question, string? SessionId,
+    Guid? WorkspaceId, int? WorkspaceGeneration, string? BaseRevision, long ActiveElapsedMilliseconds, ExecutionReportDto? Report);
+public sealed record ReserveWorkspaceRequest(LeaseReference Lease, Guid TaskId, Guid RunId, int Generation, ProjectDto Project,
+    BranchReference Branch, string BaseRevision, string Context);
+public sealed record WorkspaceReservationDto(Guid WorkspaceId, int Generation, string Path, string State);
+public sealed record WorkspaceDependencyDto(string Path, string Location, string Revision);
+public sealed record WorkspaceCheckoutDto(BranchReference Branch, string Revision, string? TaskBranch, WorkspaceDependencyDto[] Dependencies);
+public sealed record ReportWorkspacePreparedRequest(LeaseReference Lease, Guid TaskId, Guid? OwningRunId, int Generation,
+    int ProjectVersion, string BaseRevision, BranchReference Branch, string State, WorkspaceCheckoutDto Checkout, DateTimeOffset UpdatedAtUtc);
+public sealed record ReleaseWorkspaceRequest(LeaseReference Lease, Guid RunId, bool ProcessExitConfirmed);
+public sealed record UpdateRunStateRequest(LeaseReference Lease, string? SessionId, RunStatus? Status,
+    long? ActiveElapsedMilliseconds, Guid? WorkspaceId, string? BaseRevision);
 public sealed record CompletionResponse(Guid WorkItemId, WorkItemStatus Status);
 public sealed record RunnerConnectionOptions
 {

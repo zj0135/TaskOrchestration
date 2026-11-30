@@ -15,6 +15,7 @@ public enum ArtifactKind { ChangeSet, Report, Validation, Delivery, Handoff }
 public enum PermissionPolicy { AllowOnce, Reject }
 public enum DeliveryMode { Manual, Automatic }
 public enum ChangeKind { Added, Modified, Deleted, Renamed, Copied, PropertyChanged }
+public enum ExecuteOutcome { ReadyForValidation, WaitingInput, Failed }
 
 public static class TaskPresentation
 {

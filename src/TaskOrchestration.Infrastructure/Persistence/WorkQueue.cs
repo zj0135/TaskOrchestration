@@ -5,10 +5,23 @@ using TaskStatus = TaskOrchestration.Core.Contracts.TaskStatus;
 
 namespace TaskOrchestration.Infrastructure.Persistence;
 
-public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timing, IWorkCompletionPolicy policy, TimeProvider clock)
+public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timing, IWorkCompletionPolicy policy, TimeProvider clock, ITaskEventNotifier? notifier = null)
 {
     private static readonly WorkItemStatus[] Occupying = [WorkItemStatus.Leased, WorkItemStatus.Running, WorkItemStatus.Reconciling];
     private DateTimeOffset Now => clock.GetUtcNow();
+    private async Task NotifySafeAsync(TaskNotificationBatch batch)
+    {
+        if (notifier is null || (batch.Events.Length == 0 && batch.UpdatedTasks.Length == 0)) return;
+        try { await notifier.PublishAsync(batch, CancellationToken.None); } catch { }
+    }
+    private static async Task<TaskNotificationBatch> BuildBatchAsync(OrchestrationDbContext db, IEnumerable<TaskEventRecord> events, IEnumerable<Guid> taskIds, CancellationToken ct)
+    {
+        var taskEvents = events.Where(e => e.TaskId.HasValue).Select(TaskProjection.ToEventDto).ToArray();
+        var ids = taskIds.Concat(events.Where(e => e.TaskId.HasValue).Select(e => e.TaskId!.Value)).Distinct().ToArray();
+        var tasks = ids.Length == 0 ? [] : await db.Tasks.AsNoTracking().Where(t => ids.Contains(t.Id)).ToListAsync(ct);
+        var cards = await TaskProjection.BuildCardsAsync(db, tasks, ct);
+        return new(taskEvents, cards);
+    }
 
     public Task<OperationDto> StartProbeAsync(Guid agentId, StartOperationRequest request, CancellationToken ct = default) => store.WriteAsync(async db =>
     {
@@ -52,50 +65,87 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         return ToDto(AddWork(db, plan));
     }, ct);
 
-    public Task<ClaimWorkResponse> ClaimAsync(ClaimWorkRequest request, CancellationToken ct = default) => store.WriteAsync(async db =>
+    public async Task<ClaimWorkResponse> ClaimAsync(ClaimWorkRequest request, CancellationToken ct = default)
     {
-        ValidateRunnerId(request.RunnerId);
-        ConfigurationService.Require(request.AvailableSlots is > 0 and <= 256 && request.SupportedKinds is { Length: > 0 } && request.SupportedKinds.All(Enum.IsDefined), "Invalid available slots or supported kinds.");
-        var now = Now;
-        var settings = await ConfigurationService.RuntimeAsync(db, ct);
-        var active = await db.WorkItems.Where(x => Occupying.Contains(x.Status)).ToListAsync(ct);
-        // Reconciling leases still consume capacity; expiration is not proof of process exit.
-        var total = active.Count;
-        var ordinary = active.Count(x => x.Kind != WorkItemKind.Dispatch);
-        var agents = await db.AgentProfiles.ToDictionaryAsync(x => x.Id, ct);
-        var claimed = new List<ClaimedWorkDto>();
-        var candidates = await db.WorkItems.Where(x => x.Status == WorkItemStatus.Pending && x.AvailableAtUtc <= now && request.SupportedKinds.Contains(x.Kind))
-            .OrderByDescending(x => x.Kind == WorkItemKind.Dispatch).ThenBy(x => x.AvailableAtUtc).ThenBy(x => x.CreatedAtUtc).ToListAsync(ct);
-        foreach (var work in candidates)
+        var (response, batch) = await store.WriteAsync(async db =>
         {
-            if (total >= settings.MaxConcurrentRuns || claimed.Count >= request.AvailableSlots) break;
-            if (work.Kind != WorkItemKind.Dispatch && ordinary >= settings.MaxConcurrentRuns - settings.DispatcherReservedSlots) continue;
-            AgentProfileDto? profile = null;
-            if (work.AgentProfileId is { } agentId)
+            ValidateRunnerId(request.RunnerId);
+            ConfigurationService.Require(request.AvailableSlots is > 0 and <= 256 && request.SupportedKinds is { Length: > 0 } && request.SupportedKinds.All(Enum.IsDefined), "Invalid available slots or supported kinds.");
+            var now = Now;
+            var settings = await ConfigurationService.RuntimeAsync(db, ct);
+            var active = await db.WorkItems.Where(x => Occupying.Contains(x.Status)).ToListAsync(ct);
+            // Reconciling leases still consume capacity; expiration is not proof of process exit.
+            var total = active.Count;
+            var ordinary = active.Count(x => x.Kind != WorkItemKind.Dispatch);
+            var agents = await db.AgentProfiles.ToDictionaryAsync(x => x.Id, ct);
+            var claimed = new List<ClaimedWorkDto>();
+            var events = new List<TaskEventRecord>();
+            var touchedTasks = new HashSet<Guid>();
+            var candidates = await db.WorkItems.Where(x => x.Status == WorkItemStatus.Pending && x.AvailableAtUtc <= now && request.SupportedKinds.Contains(x.Kind))
+                .OrderByDescending(x => x.Kind == WorkItemKind.Dispatch).ThenBy(x => x.AvailableAtUtc).ThenBy(x => x.CreatedAtUtc).ToListAsync(ct);
+            foreach (var work in candidates)
             {
-                if (!agents.TryGetValue(agentId, out var agent)) continue;
-                if (!agent.Enabled && work.Kind != WorkItemKind.ProbeAgent) continue;
-                if (active.Count(x => x.AgentProfileId == agentId) >= agent.MaxConcurrency) continue;
-                profile = work.Kind == WorkItemKind.ProbeAgent ? JsonData.Read<AgentProbeWork>(work.PayloadJson).Agent : ConfigurationService.ToDto(agent);
+                if (total >= settings.MaxConcurrentRuns || claimed.Count >= request.AvailableSlots) break;
+                if (work.Kind != WorkItemKind.Dispatch && ordinary >= settings.MaxConcurrentRuns - settings.DispatcherReservedSlots) continue;
+                AgentProfileDto? profile = null;
+                if (work.AgentProfileId is { } agentId)
+                {
+                    if (!agents.TryGetValue(agentId, out var agent)) continue;
+                    if (!agent.Enabled && work.Kind != WorkItemKind.ProbeAgent) continue;
+                    if (active.Count(x => x.AgentProfileId == agentId) >= agent.MaxConcurrency) continue;
+                    profile = work.Kind == WorkItemKind.ProbeAgent ? JsonData.Read<AgentProbeWork>(work.PayloadJson).Agent : ConfigurationService.ToDto(agent);
+                }
+                var effective = ConfigurationService.EffectiveSettings(settings, profile);
+                var token = Guid.NewGuid();
+                var leaseExpiry = now.AddSeconds(timing.LeaseSeconds);
+                var version = work.Version;
+                var changed = await db.WorkItems.Where(x => x.Id == work.Id && x.Status == WorkItemStatus.Pending && x.Version == version)
+                    .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, WorkItemStatus.Leased).SetProperty(x => x.LeaseOwner, request.RunnerId)
+                        .SetProperty(x => x.LeaseToken, token).SetProperty(x => x.LeaseExpiresAtUtc, leaseExpiry)
+                        .SetProperty(x => x.SettingsSnapshotJson, JsonData.Write(effective)).SetProperty(x => x.Version, version + 1), ct);
+                if (changed != 1) continue;
+                // ExecuteUpdate bypasses tracking; reload before any further tracked mutation.
+                await db.Entry(work).ReloadAsync(ct);
+                if (work.TaskId is { } taskId && profile is not null && work.Kind is WorkItemKind.Dispatch or WorkItemKind.Execute)
+                {
+                    var task = await db.Tasks.FindAsync([taskId], ct);
+                    if (task is not null)
+                    {
+                        var project = await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct);
+                        var maxAttempt = await db.Runs.Where(x => x.TaskId == taskId).Select(x => (int?)x.Attempt).MaxAsync(ct) ?? 0;
+                        var run = new RunRecord
+                        {
+                            Id = Guid.NewGuid(),
+                            TaskId = taskId,
+                            Role = work.Kind == WorkItemKind.Dispatch ? AgentRole.Dispatcher : AgentRole.Worker,
+                            Attempt = maxAttempt + 1,
+                            AgentProfileId = profile.Id,
+                            RunnerId = request.RunnerId,
+                            RequirementVersion = task.RequirementVersion,
+                            ConfigurationSnapshotJson = JsonData.Write(new { project = ConfigurationService.ToDto(project), agent = profile, settings = effective }),
+                            Status = RunStatus.Preparing,
+                            StartedAtUtc = now,
+                            LastHeartbeatAtUtc = now
+                        };
+                        db.Runs.Add(run);
+                        work.RunId = run.Id;
+                        task.CurrentRunId = run.Id;
+                        task.Status = work.Kind == WorkItemKind.Dispatch ? TaskStatus.Dispatching : TaskStatus.Running;
+                        task.UpdatedAtUtc = now;
+                        touchedTasks.Add(taskId);
+                    }
+                }
+                active.Add(work); total++; if (work.Kind != WorkItemKind.Dispatch) ordinary++;
+                claimed.Add(new(ToDto(work), Lease(work), leaseExpiry, effective));
+                events.Add(AddEvent(db, work, "work.claimed", new { request.RunnerId, work.Generation }));
             }
-            var effective = ConfigurationService.EffectiveSettings(settings, profile);
-            var token = Guid.NewGuid();
-            var leaseExpiry = now.AddSeconds(timing.LeaseSeconds);
-            var version = work.Version;
-            var changed = await db.WorkItems.Where(x => x.Id == work.Id && x.Status == WorkItemStatus.Pending && x.Version == version)
-                .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, WorkItemStatus.Leased).SetProperty(x => x.LeaseOwner, request.RunnerId)
-                    .SetProperty(x => x.LeaseToken, token).SetProperty(x => x.LeaseExpiresAtUtc, leaseExpiry)
-                    .SetProperty(x => x.SettingsSnapshotJson, JsonData.Write(effective)).SetProperty(x => x.Version, version + 1), ct);
-            if (changed != 1) continue;
-            // ExecuteUpdate bypasses tracking; reload before any further tracked mutation.
-            await db.Entry(work).ReloadAsync(ct);
-            active.Add(work); total++; if (work.Kind != WorkItemKind.Dispatch) ordinary++;
-            claimed.Add(new(ToDto(work), Lease(work), leaseExpiry, effective));
-            AddEvent(db, work, "work.claimed", new { request.RunnerId, work.Generation });
-        }
-        await TouchRunnerAsync(db, request.RunnerId, null, now, ct);
-        return new ClaimWorkResponse([.. claimed], 1000);
-    }, ct);
+            await TouchRunnerAsync(db, request.RunnerId, null, now, ct);
+            await db.SaveChangesAsync(ct);
+            return (new ClaimWorkResponse([.. claimed], 1000), await BuildBatchAsync(db, events, touchedTasks, ct));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return response;
+    }
 
     public Task<RunnerHeartbeatResponse> HeartbeatAsync(RunnerHeartbeatRequest request, CancellationToken ct = default) => store.WriteAsync(async db =>
     {
@@ -138,111 +188,146 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         return true;
     }, ct);
 
-    public Task<ReportEventsResponse> ReportEventsAsync(ReportEventsRequest request, CancellationToken ct = default) => store.WriteAsync(async db =>
+    public async Task<ReportEventsResponse> ReportEventsAsync(ReportEventsRequest request, CancellationToken ct = default)
     {
-        ConfigurationService.Require(request.Events is { Length: > 0 and <= 100 }, "Event batch size must be 1..100.");
-        var acknowledged = new List<Guid>();
-        foreach (var item in request.Events)
+        var (response, batch) = await store.WriteAsync(async db =>
         {
-            ConfigurationService.Require(item.SourceEventId != Guid.Empty && !string.IsNullOrWhiteSpace(item.Type) && item.Payload.GetRawText().Length <= 65536, "Invalid event identity/type/payload size.");
-            var hash = JsonData.Hash(item);
-            var duplicate = db.Events.Local.FirstOrDefault(x => x.SourceEventId == item.SourceEventId) ?? await db.Events.SingleOrDefaultAsync(x => x.SourceEventId == item.SourceEventId, ct);
-            if (duplicate is not null)
+            ConfigurationService.Require(request.Events is { Length: > 0 and <= 100 }, "Event batch size must be 1..100.");
+            var acknowledged = new List<Guid>();
+            var added = new List<TaskEventRecord>();
+            foreach (var item in request.Events)
             {
-                if (duplicate.SourceHash != hash) throw new DomainException("idempotency_conflict", "Event id already has different contents.", 409);
-                acknowledged.Add(item.SourceEventId); continue;
+                ConfigurationService.Require(item.SourceEventId != Guid.Empty && !string.IsNullOrWhiteSpace(item.Type) && item.Payload.GetRawText().Length <= 65536, "Invalid event identity/type/payload size.");
+                var hash = JsonData.Hash(item);
+                var duplicate = db.Events.Local.FirstOrDefault(x => x.SourceEventId == item.SourceEventId) ?? await db.Events.SingleOrDefaultAsync(x => x.SourceEventId == item.SourceEventId, ct);
+                if (duplicate is not null)
+                {
+                    if (duplicate.SourceHash != hash) throw new DomainException("idempotency_conflict", "Event id already has different contents.", 409);
+                    acknowledged.Add(item.SourceEventId); continue;
+                }
+                var work = await GetValidAsync(db, item.Lease, ct);
+                ConfigurationService.Require(item.TaskId == work.TaskId && item.RunId == work.RunId, "Event task/run do not match work ownership.");
+                var record = new TaskEventRecord
+                {
+                    SourceEventId = item.SourceEventId,
+                    WorkItemId = work.Id,
+                    TaskId = work.TaskId,
+                    RunId = work.RunId,
+                    Type = item.Type,
+                    PayloadJson = item.Payload.GetRawText(),
+                    SourceHash = hash,
+                    IsReplay = item.IsReplay,
+                    CreatedAtUtc = Now
+                };
+                db.Events.Add(record);
+                added.Add(record);
+                acknowledged.Add(item.SourceEventId);
             }
-            var work = await GetValidAsync(db, item.Lease, ct);
-            ConfigurationService.Require(item.TaskId == work.TaskId && item.RunId == work.RunId, "Event task/run do not match work ownership.");
-            db.Events.Add(new()
-            {
-                SourceEventId = item.SourceEventId,
-                WorkItemId = work.Id,
-                TaskId = work.TaskId,
-                RunId = work.RunId,
-                Type = item.Type,
-                PayloadJson = item.Payload.GetRawText(),
-                SourceHash = hash,
-                IsReplay = item.IsReplay,
-                CreatedAtUtc = Now
-            });
-            acknowledged.Add(item.SourceEventId);
-        }
-        return new ReportEventsResponse([.. acknowledged]);
-    }, ct);
+            await db.SaveChangesAsync(ct);
+            return (new ReportEventsResponse([.. acknowledged]), await BuildBatchAsync(db, added, [], ct));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return response;
+    }
 
-    public Task<CompletionResponse> CompleteAsync(CompleteWorkRequest request, CancellationToken ct = default) => store.WriteAsync(async db =>
+    public async Task<CompletionResponse> CompleteAsync(CompleteWorkRequest request, CancellationToken ct = default)
     {
-        ConfigurationService.Require(request.OperationId != Guid.Empty && request.Status is WorkItemStatus.Succeeded or WorkItemStatus.Failed or WorkItemStatus.Cancelled, "Completion needs an operationId and terminal work status.");
-        ConfigurationService.Require(request.Result.ValueKind != System.Text.Json.JsonValueKind.Undefined, "Completion result is required.");
-        var work = await db.WorkItems.FindAsync([request.Lease.WorkItemId], ct) ?? throw ConfigurationService.NotFound("Work item");
-        var hash = JsonData.Hash(request);
-        if (work.CompletionOperationId is not null)
+        var (response, batch) = await store.WriteAsync(async db =>
         {
-            if (work.CompletionOperationId != request.OperationId || work.CompletionHash != hash) throw new DomainException("idempotency_conflict", "Work was completed with a different result.", 409);
-            return new CompletionResponse(work.Id, work.Status);
-        }
-        if (!IsValid(work, request.Lease, Now)) throw StaleLease();
-        if (!request.ProcessExitConfirmed)
-        {
-            work.Status = WorkItemStatus.Reconciling;
-            work.LastErrorJson = request.Error is null ? null : JsonData.Write(request.Error);
-            work.CompletionOperationId = request.OperationId;
-            work.CompletionHash = hash;
-            AddEvent(db, work, "work.exit_unconfirmed", new { work.Id });
-            return new CompletionResponse(work.Id, work.Status);
-        }
-        if (request.Status == WorkItemStatus.Failed && request.Error is null) throw new DomainException("validation_failed", "Failed work requires an error.");
-        var transition = policy.Plan(ToDto(work), request);
-        if (work.Kind == WorkItemKind.QueryBranches && request.Status == WorkItemStatus.Succeeded)
-        {
-            var snapshot = JsonData.Read<BranchQueryWork>(work.PayloadJson).Project;
-            var result = request.Result.Deserialize<BranchListDto>(JsonData.Options) ?? throw new DomainException("invalid_branch_result", "Missing branch result.");
-            ConfigurationService.Require(result.ProjectId == snapshot.Id && result.ProjectVersion == snapshot.Version && result.Branches is not null &&
-                result.Branches.All(x => x.RepositoryType == snapshot.RepositoryType && !string.IsNullOrWhiteSpace(x.Key) && !string.IsNullOrWhiteSpace(x.Location)) &&
-                result.Branches.Select(x => x.Key).Distinct().Count() == result.Branches.Length, "Branch result does not match the claimed project.");
-            var project = await db.Projects.FindAsync([snapshot.Id], ct) ?? throw ConfigurationService.NotFound("Project");
-            var cache = project.BranchCacheJson is null ? null : JsonData.Read<BranchListDto>(project.BranchCacheJson);
-            var previousWork = cache?.OperationId is { } previousId ? await db.WorkItems.FindAsync([previousId], ct) : null;
-            if (project.Version == snapshot.Version && (previousWork is null || previousWork.CreatedAtUtc <= work.CreatedAtUtc))
-                project.BranchCacheJson = JsonData.Write(result with { RefreshedAtUtc = Now, OperationId = work.Id });
-        }
-        var newerProbeCompleted = work.Kind == WorkItemKind.ProbeAgent && await db.WorkItems.AnyAsync(x => x.AgentProfileId == work.AgentProfileId &&
-            x.Kind == WorkItemKind.ProbeAgent && x.CreatedAtUtc > work.CreatedAtUtc &&
-            (x.Status == WorkItemStatus.Succeeded || x.Status == WorkItemStatus.Failed || x.Status == WorkItemStatus.Cancelled), ct);
-        if (work.Kind == WorkItemKind.ProbeAgent && request.Status == WorkItemStatus.Succeeded && !newerProbeCompleted)
-        {
-            var snapshot = JsonData.Read<AgentProbeWork>(work.PayloadJson);
-            var capability = request.Result.Deserialize<AgentCapabilitySnapshot>(JsonData.Options) ?? throw new DomainException("invalid_probe_result", "Missing capability snapshot.");
-            ConfigurationService.Require(capability.ProtocolVersion == 1, "Probe returned an unsupported protocol version.");
-            var row = await db.AgentProfiles.FindAsync([snapshot.Agent.Id], ct) ?? throw ConfigurationService.NotFound("Agent");
-            row.LastProbeJson = JsonData.Write(new AgentProbeDto(row.Id, snapshot.Agent.Version, request.Lease.RunnerId, Now, true, capability, null));
-            // Probe metadata is not a configuration edit: keep the configuration concurrency version unchanged.
-        }
-        else if (work.Kind == WorkItemKind.ProbeAgent && work.AgentProfileId is { } agentId && !newerProbeCompleted)
-        {
-            var row = await db.AgentProfiles.FindAsync([agentId], ct);
-            if (row is not null) row.LastProbeJson = JsonData.Write(new AgentProbeDto(agentId, JsonData.Read<AgentProbeWork>(work.PayloadJson).Agent.Version, request.Lease.RunnerId, Now, false, null, request.Error));
-        }
-        work.Status = request.Status; work.ResultJson = request.Result.GetRawText(); work.LastErrorJson = request.Error is null ? null : JsonData.Write(request.Error);
-        work.ProcessExitConfirmed = true; work.CompletionOperationId = request.OperationId; work.CompletionHash = hash;
-        if (transition.TaskStatus is { } status && work.TaskId is { } id)
-        {
-            var task = await db.Tasks.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Task");
-            task.Status = status; task.UpdatedAtUtc = Now;
-        }
-        foreach (var next in transition.NextWork)
-            if (!await db.WorkItems.AnyAsync(x => x.IdempotencyKey == next.IdempotencyKey, ct)) AddWork(db, next);
-        AddEvent(db, work, "work.completed", new { request.Status, request.ProcessExitConfirmed });
-        var effective = JsonData.Read<RuntimeSettingsDto>(work.SettingsSnapshotJson!);
-        // Only a probe has no repository side effects. Other stages need explicit retry/reconciliation policies.
-        if (work.Kind == WorkItemKind.ProbeAgent && request.Status == WorkItemStatus.Failed && request.Error?.Code == "agent_transient" && work.RetryCount < effective.TransientRetryLimit)
-        {
-            var retry = AddWork(db, new(work.Kind, $"retry:{work.IdempotencyKey}:{work.RetryCount + 1}", JsonData.Read<System.Text.Json.JsonElement>(work.PayloadJson), work.TaskId, work.AgentProfileId,
-                work.ProjectId, work.RunId, Now.AddSeconds(Math.Min(60, Math.Pow(2, work.RetryCount + 1)))));
-            retry.RetryCount = work.RetryCount + 1; retry.RetryOfWorkItemId = work.Id;
-        }
-        return new CompletionResponse(work.Id, work.Status);
+            ConfigurationService.Require(request.OperationId != Guid.Empty && request.Status is WorkItemStatus.Succeeded or WorkItemStatus.Failed or WorkItemStatus.Cancelled, "Completion needs an operationId and terminal work status.");
+            ConfigurationService.Require(request.Result.ValueKind != JsonValueKind.Undefined, "Completion result is required.");
+            var work = await db.WorkItems.FindAsync([request.Lease.WorkItemId], ct) ?? throw ConfigurationService.NotFound("Work item");
+            var hash = JsonData.Hash(request);
+            if (work.CompletionOperationId is not null)
+            {
+                if (work.CompletionOperationId != request.OperationId || work.CompletionHash != hash) throw new DomainException("idempotency_conflict", "Work was completed with a different result.", 409);
+                return (new CompletionResponse(work.Id, work.Status), new TaskNotificationBatch([], []));
+            }
+            if (!IsValid(work, request.Lease, Now)) throw StaleLease();
+            if (!request.ProcessExitConfirmed)
+            {
+                work.Status = WorkItemStatus.Reconciling;
+                work.LastErrorJson = request.Error is null ? null : JsonData.Write(request.Error);
+                work.CompletionOperationId = request.OperationId;
+                work.CompletionHash = hash;
+                var unconfirmed = AddEvent(db, work, "work.exit_unconfirmed", new { work.Id });
+                await db.SaveChangesAsync(ct);
+                return (new CompletionResponse(work.Id, work.Status), await BuildBatchAsync(db, [unconfirmed], [], ct));
+            }
+            if (request.Status == WorkItemStatus.Failed && request.Error is null) throw new DomainException("validation_failed", "Failed work requires an error.");
+            var transition = policy is OrchestrationCompletionPolicy
+                ? await OrchestrationCompletionPolicy.PlanAsync(db, work, request, Now, ct)
+                : policy.Plan(ToDto(work), request);
+            if (work.Kind == WorkItemKind.QueryBranches && request.Status == WorkItemStatus.Succeeded)
+            {
+                var snapshot = JsonData.Read<BranchQueryWork>(work.PayloadJson).Project;
+                var result = request.Result.Deserialize<BranchListDto>(JsonData.Options) ?? throw new DomainException("invalid_branch_result", "Missing branch result.");
+                ConfigurationService.Require(result.ProjectId == snapshot.Id && result.ProjectVersion == snapshot.Version && result.Branches is not null &&
+                    result.Branches.All(x => x.RepositoryType == snapshot.RepositoryType && !string.IsNullOrWhiteSpace(x.Key) && !string.IsNullOrWhiteSpace(x.Location)) &&
+                    result.Branches.Select(x => x.Key).Distinct().Count() == result.Branches.Length, "Branch result does not match the claimed project.");
+                var project = await db.Projects.FindAsync([snapshot.Id], ct) ?? throw ConfigurationService.NotFound("Project");
+                var cache = project.BranchCacheJson is null ? null : JsonData.Read<BranchListDto>(project.BranchCacheJson);
+                var previousWork = cache?.OperationId is { } previousId ? await db.WorkItems.FindAsync([previousId], ct) : null;
+                if (project.Version == snapshot.Version && (previousWork is null || previousWork.CreatedAtUtc <= work.CreatedAtUtc))
+                    project.BranchCacheJson = JsonData.Write(result with { RefreshedAtUtc = Now, OperationId = work.Id });
+            }
+            var newerProbeCompleted = work.Kind == WorkItemKind.ProbeAgent && await db.WorkItems.AnyAsync(x => x.AgentProfileId == work.AgentProfileId &&
+                x.Kind == WorkItemKind.ProbeAgent && x.CreatedAtUtc > work.CreatedAtUtc &&
+                (x.Status == WorkItemStatus.Succeeded || x.Status == WorkItemStatus.Failed || x.Status == WorkItemStatus.Cancelled), ct);
+            if (work.Kind == WorkItemKind.ProbeAgent && request.Status == WorkItemStatus.Succeeded && !newerProbeCompleted)
+            {
+                var snapshot = JsonData.Read<AgentProbeWork>(work.PayloadJson);
+                var capability = request.Result.Deserialize<AgentCapabilitySnapshot>(JsonData.Options) ?? throw new DomainException("invalid_probe_result", "Missing capability snapshot.");
+                ConfigurationService.Require(capability.ProtocolVersion == 1, "Probe returned an unsupported protocol version.");
+                var row = await db.AgentProfiles.FindAsync([snapshot.Agent.Id], ct) ?? throw ConfigurationService.NotFound("Agent");
+                row.LastProbeJson = JsonData.Write(new AgentProbeDto(row.Id, snapshot.Agent.Version, request.Lease.RunnerId, Now, true, capability, null));
+                // Probe metadata is not a configuration edit: keep the configuration concurrency version unchanged.
+            }
+            else if (work.Kind == WorkItemKind.ProbeAgent && work.AgentProfileId is { } agentId && !newerProbeCompleted)
+            {
+                var row = await db.AgentProfiles.FindAsync([agentId], ct);
+                if (row is not null) row.LastProbeJson = JsonData.Write(new AgentProbeDto(agentId, JsonData.Read<AgentProbeWork>(work.PayloadJson).Agent.Version, request.Lease.RunnerId, Now, false, null, request.Error));
+            }
+            work.Status = request.Status; work.ResultJson = request.Result.GetRawText(); work.LastErrorJson = request.Error is null ? null : JsonData.Write(request.Error);
+            work.ProcessExitConfirmed = true; work.CompletionOperationId = request.OperationId; work.CompletionHash = hash;
+            var touched = new HashSet<Guid>();
+            if (transition.TaskStatus is { } status && work.TaskId is { } id)
+            {
+                var task = await db.Tasks.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Task");
+                task.Status = status; task.UpdatedAtUtc = Now;
+                touched.Add(id);
+            }
+            foreach (var next in transition.NextWork)
+                if (!await db.WorkItems.AnyAsync(x => x.IdempotencyKey == next.IdempotencyKey, ct)) AddWork(db, next);
+            var completedEvent = AddEvent(db, work, "work.completed", new { request.Status, request.ProcessExitConfirmed });
+            var effective = JsonData.Read<RuntimeSettingsDto>(work.SettingsSnapshotJson!);
+            // Only a probe has no repository side effects. Other stages need explicit retry/reconciliation policies.
+            if (work.Kind == WorkItemKind.ProbeAgent && request.Status == WorkItemStatus.Failed && request.Error?.Code == "agent_transient" && work.RetryCount < effective.TransientRetryLimit)
+            {
+                var retry = AddWork(db, new(work.Kind, $"retry:{work.IdempotencyKey}:{work.RetryCount + 1}", JsonData.Read<JsonElement>(work.PayloadJson), work.TaskId, work.AgentProfileId,
+                    work.ProjectId, work.RunId, Now.AddSeconds(Math.Min(60, Math.Pow(2, work.RetryCount + 1)))));
+                retry.RetryCount = work.RetryCount + 1; retry.RetryOfWorkItemId = work.Id;
+            }
+            await db.SaveChangesAsync(ct);
+            var newEvents = db.Events.Local.Where(e => e.EventId > 0 || e == completedEvent).ToArray();
+            return (new CompletionResponse(work.Id, work.Status), await BuildBatchAsync(db, newEvents, touched, ct));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return response;
+    }
+
+    public Task<bool> UpdateRunStateAsync(Guid runId, UpdateRunStateRequest request, CancellationToken ct = default) => store.WriteAsync(async db =>
+    {
+        var work = await GetValidAsync(db, request.Lease, ct);
+        ConfigurationService.Require(work.RunId == runId, "Run does not belong to this lease.");
+        var run = await db.Runs.FindAsync([runId], ct) ?? throw ConfigurationService.NotFound("Run");
+        if (!string.IsNullOrWhiteSpace(request.SessionId)) run.SessionId = request.SessionId;
+        if (request.Status is { } status) run.Status = status;
+        if (request.ActiveElapsedMilliseconds is { } elapsed) run.ActiveElapsedMilliseconds = Math.Max(run.ActiveElapsedMilliseconds, elapsed);
+        if (request.WorkspaceId is { } workspaceId) run.WorkspaceId = workspaceId;
+        if (!string.IsNullOrWhiteSpace(request.BaseRevision)) run.BaseRevision = request.BaseRevision;
+        run.LastHeartbeatAtUtc = Now;
+        return true;
     }, ct);
 
     public Task<int> ReconcileExpiredAsync(CancellationToken ct = default) => store.WriteAsync(async db =>
@@ -257,13 +342,14 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         return expired.Count;
     }, ct);
 
-    public Task<string> AllocateTaskNumberAsync(CancellationToken ct = default) => store.WriteAsync(async db =>
+    public Task<string> AllocateTaskNumberAsync(CancellationToken ct = default) => store.WriteAsync(db => AllocateTaskNumberAsync(db, ct), ct);
+    internal static async Task<string> AllocateTaskNumberAsync(OrchestrationDbContext db, CancellationToken ct)
     {
         var sequence = await db.NumberSequences.SingleAsync(x => x.Id == "tasks", ct);
         return $"T-{sequence.NextValue++}";
-    }, ct);
+    }
 
-    private WorkItemRecord AddWork(OrchestrationDbContext db, WorkPlan plan)
+    internal WorkItemRecord AddWork(OrchestrationDbContext db, WorkPlan plan)
     {
         ConfigurationService.Require(!string.IsNullOrWhiteSpace(plan.IdempotencyKey) && Enum.IsDefined(plan.Kind), "Work kind and idempotency key are required.");
         var row = new WorkItemRecord
@@ -274,6 +360,7 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
             AgentProfileId = plan.AgentProfileId,
             ProjectId = plan.ProjectId,
             Kind = plan.Kind,
+            Generation = Math.Max(1, plan.Generation),
             IdempotencyKey = plan.IdempotencyKey,
             PayloadJson = plan.Payload.GetRawText(),
             CreatedAtUtc = Now,
@@ -284,8 +371,19 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         AddEvent(db, row, "work.queued", new { row.Kind });
         return row;
     }
-    private void AddEvent(OrchestrationDbContext db, WorkItemRecord work, string type, object payload) => db.Events.Add(new()
-    { SourceEventId = Guid.NewGuid(), WorkItemId = work.Id, TaskId = work.TaskId, RunId = work.RunId, Type = type, PayloadJson = JsonData.Write(payload), CreatedAtUtc = Now });
+    private TaskEventRecord AddEvent(OrchestrationDbContext db, WorkItemRecord work, string type, object payload)
+    {
+        var record = new TaskEventRecord
+        { SourceEventId = Guid.NewGuid(), WorkItemId = work.Id, TaskId = work.TaskId, RunId = work.RunId, Type = type, PayloadJson = JsonData.Write(payload), CreatedAtUtc = Now };
+        db.Events.Add(record);
+        return record;
+    }
+    public async Task EnsureValidLeaseAsync(LeaseReference lease, CancellationToken ct = default)
+    {
+        await using var db = store.CreateContext();
+        await GetValidAsync(db, lease, ct);
+    }
+
     private async Task<WorkItemRecord> GetValidAsync(OrchestrationDbContext db, LeaseReference lease, CancellationToken ct)
     {
         var work = await db.WorkItems.FindAsync([lease.WorkItemId], ct);

@@ -15,6 +15,7 @@
     "contracts:check": "dotnet run --project ../tools/TaskOrchestration.ContractGenerator -- src/api/contracts.generated.ts --check"
   },
   "dependencies": {
+    "@microsoft/signalr": "^11.0.0",
     "element-plus": "2.14.9",
     "pinia": "4.1.0",
     "vue": "3.5.46",

@@ -74,7 +74,11 @@ public sealed class ConfigurationService(DatabaseStore store)
             settingsRow.ConfigurationJson = JsonData.Write(settings with { DispatcherAgentProfileId = null });
         else if (id is null && settings.DispatcherAgentProfileId is null && value.Enabled && value.Role == AgentRole.Dispatcher &&
                  !await db.AgentProfiles.AnyAsync(x => x.Enabled && x.Role == AgentRole.Dispatcher, ct))
+        {
             settingsRow.ConfigurationJson = JsonData.Write(settings with { DispatcherAgentProfileId = row.Id });
+            await db.SaveChangesAsync(ct);
+            await OrchestrationWorkPlanner.UnblockPendingDispatchesAsync(db, DateTimeOffset.UtcNow, ct);
+        }
         Receipts.Add(db, request.OperationId, scope, request, value);
         return value;
     }, ct);
@@ -92,6 +96,8 @@ public sealed class ConfigurationService(DatabaseStore store)
         Receipts.CheckVersion(row.Version, request.ExpectedVersion);
         value = value with { Version = row.Version + 1 };
         row.ConfigurationJson = JsonData.Write(value);
+        if (value.DispatcherAgentProfileId is not null)
+            await OrchestrationWorkPlanner.UnblockPendingDispatchesAsync(db, DateTimeOffset.UtcNow, ct);
         Receipts.Add(db, request.OperationId, scope, request, value);
         return value;
     }, ct);

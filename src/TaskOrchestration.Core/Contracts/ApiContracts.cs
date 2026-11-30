@@ -7,7 +7,7 @@ namespace TaskOrchestration.Core.Contracts;
 public sealed record ApiError(string Type, string Title, int Status, string Code, string Detail, string TraceId,
     int? CurrentVersion = null, Dictionary<string, string[]>? Errors = null);
 public sealed record PageRequest(int Page = 1, int PageSize = 30);
-public sealed record PageResponse<T>(T[] Items, int Page, int PageSize, int TotalCount);
+public sealed record PageResponse<T>(T[] Items, int Page, int PageSize, int TotalCount) where T : notnull;
 public sealed record EventPage(TaskEventDto[] Items, string? NextCursor, bool HasMore);
 public sealed record SaveConfigurationRequest<T>(Guid OperationId, int ExpectedVersion, T Value);
 
@@ -41,7 +41,9 @@ public static class ApiRoutes
     public const string RuntimeSettings = "/api/settings/runtime";
     public const string RuntimeStatus = "/api/runtime/status";
     public const string Tasks = "/api/tasks";
+    public const string TaskLimits = "/api/tasks/limits";
     public const string Task = "/api/tasks/{id:guid}";
+    public const string TaskHub = "/hubs/tasks";
     public const string Board = "/api/tasks/board";
     public const string Inputs = "/api/tasks/{id:guid}/inputs";
     public const string Cancel = "/api/tasks/{id:guid}/cancel";
@@ -63,4 +65,9 @@ public static class ApiRoutes
     public const string AcknowledgeInput = "/api/runner/work/{id:guid}/inputs/ack";
     public const string RegisterArtifact = "/api/runner/artifacts";
     public const string CompleteWork = "/api/runner/work/{id:guid}/complete";
+    public const string ReserveWorkspace = "/api/runner/workspaces/reserve";
+    public const string PreparedWorkspace = "/api/runner/workspaces/{id:guid}/prepared";
+    public const string ReleaseWorkspace = "/api/runner/workspaces/{id:guid}/release";
+    public const string UpdateRunState = "/api/runner/runs/{id:guid}/state";
+    public const string RunnerAttachmentContent = "/api/runner/attachments/{id:guid}/content";
 }
