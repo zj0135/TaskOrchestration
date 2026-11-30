@@ -22,7 +22,7 @@ const router = createRouter({
     {
       path: '/tasks/:id/artifacts/:artifactId',
       name: 'artifact',
-      component: TaskPlaceholderView,
+      component: () => import('./views/ArtifactView.vue'),
     },
     {
       path: '/tasks/:id',

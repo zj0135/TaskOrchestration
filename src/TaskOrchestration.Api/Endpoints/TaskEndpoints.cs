@@ -27,6 +27,12 @@ public static class TaskEndpoints
             service.CancelAsync(id, request, ct));
         app.MapPost(ApiRoutes.Retry, (Guid id, TaskMutationRequest request, TaskService service, CancellationToken ct) =>
             service.RetryAsync(id, request, ct));
+        app.MapPost(ApiRoutes.Deliver, (Guid id, DeliverTaskRequest request, TaskService service, CancellationToken ct) =>
+            service.DeliverAsync(id, request, ct));
+        app.MapPost(ApiRoutes.VerifyDelivery, (Guid id, TaskMutationRequest request, TaskService service, CancellationToken ct) =>
+            service.VerifyDeliveryAsync(id, request, ct));
+        app.MapPost(ApiRoutes.ContinueTask, (Guid id, ContinueTaskRequest request, TaskService service, CancellationToken ct) =>
+            service.ContinueAsync(id, request, ct));
         app.MapGet(ApiRoutes.Events, (Guid id, string? after, int? limit, TaskService service, CancellationToken ct) =>
             service.GetEventsAsync(id, after, limit ?? 200, ct));
         app.MapGet(ApiRoutes.Runs, (Guid id, TaskService service, CancellationToken ct) => service.GetRunsAsync(id, ct));

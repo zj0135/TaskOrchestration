@@ -352,7 +352,7 @@
 
 ### T-026 完整成果与差异收集
 
-- [ ] 完成 T-026
+- [x] 完成 T-026
 
 依赖：T-011、T-012、T-020。设计参考：第 8.3、11 节。
 
@@ -364,7 +364,7 @@
 
 ### T-027 验证与有限返工
 
-- [ ] 完成 T-027
+- [x] 完成 T-027
 
 依赖：T-021、T-026。设计参考：第 6.3、8.4 节。
 
@@ -376,7 +376,7 @@
 
 ### T-028 Git 交付与结果核实
 
-- [ ] 完成 T-028
+- [x] 完成 T-028
 
 依赖：T-026、T-027。设计参考：第 8.4 节。
 
@@ -388,7 +388,7 @@
 
 ### T-029 SVN 交付与结果核实
 
-- [ ] 完成 T-029
+- [x] 完成 T-029
 
 依赖：T-026、T-027。设计参考：第 8.4 节。
 
@@ -400,7 +400,7 @@
 
 ### T-030 成果页及详情成果页签
 
-- [ ] 完成 T-030
+- [x] 完成 T-030
 
 依赖：T-025、T-026、T-027、T-028、T-029。原型：P-04，`任务成果页面.png`。
 
@@ -554,5 +554,10 @@
 | T-023 | 已完成 | TaskCreateView (`/tasks/new`)、项目切换 epoch 隔离、附件上传与项目摘要 | Git/SVN 真实发布、分支刷新等待、切项目清空旧分支、上传与幂等提交 | 表单草稿保护；禁止手动指派 Agent |
 | T-024 | 已完成 | TaskBoardView (`/tasks`)、TaskCard、六列看板/列表切换、URL 查询同步与异常入口 | 实时卡片更新、筛选计数一致、选择失败/取消自动切列表、刷新保留筛选 | 无拖拽改状态旁路；1672/1440/1280 无溢出 |
 | T-025 | 已完成 | TaskDetailView (`/tasks/:id`)、EventTimeline、ToolCallPanel、TaskInputComposer、四页签 | 分配理由与工具活动时间线、补充要求/停止/重试、运行历史隔离、变更/验证空态 | 变更与验证内容在 M4 补齐，当前无虚假绿色通过 |
+| T-026 | 已完成 | ArtifactPackage（ZIP 无截断归档与 Myers 文本 Diff）、ArtifactService、Git/SVN CollectChangesAsync 与 Runner 成果上传 | Git 提交+工作区/重命名/删除/二进制/大文件截断预览与完整 ZIP 下载测试；SVN 属性与复制收集 | 网页端超大变更预览受限且标明提示，原始二进制与完整文件无截断持久化 |
+| T-027 | 已完成 | ValidationRunner、ValidateHandler、WorkPlanning 自动验证与有限返工（最多 2 次）及未配置验证门禁拦截 | 成功/失败命令执行、超限 2 次自动转 Failed、未配置需确认勾选拦截与自动交付触发测试 | 未配置自动验证明确标记“未配置”，交付前需明确确认验收条件 |
+| T-028 | 已完成 | GitRepositoryAdapter DeliverAsync/InspectDeliveryAsync、DeliverHandler、目标级串行化与稳定交付幂等键 | bare 远端推送分支、重复交付幂等、共享分支 rebase+重验证、冲突中止保护与目标串行化 | 绝不使用 `--force`；异常失败进入 Uncertain 并提供远端 log 核实入口 |
+| T-029 | 已完成 | SvnRepositoryAdapter DeliverAsync/InspectDeliveryAsync、自动添加新文件、冲突保留、重验证提交与 log 核实 | 真实 svnadmin 仓库增删改+属性+二进制提交、非冲突并发 update+重验证、同文件冲突拦截 | 远端结果不明时不盲目重提，支持通过 svn log 核实交付标识 |
+| T-030 | 已完成 | ArtifactView (P-04 三栏成果页、Diff 切换、下载、继续修改、Git/SVN 交付与核实)、TaskDetailView 变更/验证页签补全 | Playwright Edge 全流程（Git/SVN 验证与未配置确认、P-04 Diff/下载/推送/继续修改旧成果防误交、1672/1440/1280 零溢出） | 所有核心路径与 0 控制台/HTTP 错误实测通过 |
 
-M0 已提交本地 Git：`1acf88e`；M1 已提交：`4fd2d5d`；M2 已提交：`a5ee1c3`。M3 实现留在工作区。测试、验证脚本、原始报告、下载工具和运行产物不进入 Git。下一步为 M4：T-026～T-030 成果收集、自动验证与 Git/SVN 交付。
+M0 已提交本地 Git：`1acf88e`；M1 已提交：`4fd2d5d`；M2 已提交：`a5ee1c3`；M3 已提交：`f325371`。M4 实现留在工作区。测试、验证脚本、原始报告、下载工具和运行产物不进入 Git。下一步为 M5：T-031～T-034 恢复、保留与备份。

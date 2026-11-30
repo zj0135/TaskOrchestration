@@ -26,6 +26,7 @@ builder.Services.AddSingleton<IWorkCompletionPolicy, OrchestrationCompletionPoli
 builder.Services.AddSingleton<WorkQueue>();
 builder.Services.AddSingleton<WorkspaceRegistry>();
 builder.Services.AddSingleton<AttachmentService>();
+builder.Services.AddSingleton<ArtifactService>();
 builder.Services.AddSingleton<TaskService>();
 builder.Services.AddSingleton<RuntimeStatusService>();
 builder.Services.AddHostedService<QueueMaintenance>();
@@ -40,6 +41,7 @@ app.MapGet(ApiRoutes.Health, () => new HealthResponse("ok", "TaskOrchestration.A
 app.MapConfigurationEndpoints();
 app.MapTaskEndpoints();
 app.MapAttachmentEndpoints();
+app.MapArtifactEndpoints();
 app.MapRunnerEndpoints();
 app.MapHub<TaskHub>(ApiRoutes.TaskHub);
 app.Run();

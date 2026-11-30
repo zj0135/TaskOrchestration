@@ -50,6 +50,26 @@ public sealed class RunnerApiClient : IDisposable
         await using var target = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
         await source.CopyToAsync(target, ct);
     }
+    public async Task<ArtifactDto> UploadArtifactAsync(LeaseReference lease, Guid taskId, Guid runId, ArtifactKind kind,
+        int requirementVersion, string revision, string name, string contentType, string sha256, long lengthBytes,
+        string filePath, CancellationToken ct)
+    {
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(JsonSerializer.Serialize(lease, json)), "lease");
+        form.Add(new StringContent(taskId.ToString()), "taskId");
+        form.Add(new StringContent(runId.ToString()), "runId");
+        form.Add(new StringContent(kind.ToString()), "kind");
+        form.Add(new StringContent(requirementVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)), "requirementVersion");
+        form.Add(new StringContent(revision), "revision");
+        form.Add(new StringContent(name), "name");
+        form.Add(new StringContent(contentType), "contentType");
+        form.Add(new StringContent(sha256), "sha256");
+        form.Add(new StringContent(lengthBytes.ToString(System.Globalization.CultureInfo.InvariantCulture)), "lengthBytes");
+        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        form.Add(new StreamContent(fs), "file", name);
+        using var response = await http.PostAsync(ApiRoutes.RegisterArtifact, form, ct);
+        return await ReadAsync<ArtifactDto>(response, ct);
+    }
     private async Task<T> ReadAsync<T>(HttpResponseMessage response, CancellationToken ct)
     {
         if (!response.IsSuccessStatusCode)

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskOrchestration.Core.Contracts;
@@ -27,6 +29,8 @@ public sealed class DiagnosticCompletionPolicy : IWorkCompletionPolicy
 
 public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
 {
+    public const int MaxValidationReworkAttempts = 2;
+
     public WorkTransition Plan(WorkItemDto work, CompleteWorkRequest completion)
     {
         if (work.Kind is WorkItemKind.ProbeAgent or WorkItemKind.QueryBranches)
@@ -51,23 +55,14 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
             return new(TaskStatus.Cancelled, []);
         }
 
-        if (work.Kind == WorkItemKind.Dispatch)
-            return await PlanDispatchAsync(db, task, work, run, completion, now, ct);
-        if (work.Kind == WorkItemKind.Execute)
-            return await PlanExecuteAsync(db, task, work, run, completion, now, ct);
-        if (work.Kind == WorkItemKind.Validate)
+        return work.Kind switch
         {
-            if (completion.Status == WorkItemStatus.Failed)
-            {
-                task.WaitingReason = completion.Error?.Detail ?? "验证失败";
-                task.UpdatedAtUtc = now;
-                AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.failed", new { message = task.WaitingReason }, now);
-                return new(TaskStatus.Failed, []);
-            }
-            return new(TaskStatus.Ready, []);
-        }
-
-        return new(null, []);
+            WorkItemKind.Dispatch => await PlanDispatchAsync(db, task, work, run, completion, now, ct),
+            WorkItemKind.Execute => await PlanExecuteAsync(db, task, work, run, completion, now, ct),
+            WorkItemKind.Validate => await PlanValidateAsync(db, task, work, completion, now, ct),
+            WorkItemKind.Deliver => await PlanDeliverAsync(db, task, work, completion, now, ct),
+            _ => new(null, [])
+        };
     }
 
     private static async Task<WorkTransition> PlanDispatchAsync(OrchestrationDbContext db, TaskRecord task, WorkItemRecord work,
@@ -137,7 +132,7 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
         return new(TaskStatus.Queued, [nextPlan]);
     }
 
-    private static Task<WorkTransition> PlanExecuteAsync(OrchestrationDbContext db, TaskRecord task, WorkItemRecord work,
+    private static async Task<WorkTransition> PlanExecuteAsync(OrchestrationDbContext db, TaskRecord task, WorkItemRecord work,
         RunRecord? run, CompleteWorkRequest completion, DateTimeOffset now, CancellationToken ct)
     {
         ExecuteResult? result = null;
@@ -167,7 +162,7 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
             task.WaitingReason = reason;
             task.UpdatedAtUtc = now;
             AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.failed", new { role = "Worker", message = reason }, now);
-            return Task.FromResult(new WorkTransition(TaskStatus.Failed, []));
+            return new(TaskStatus.Failed, []);
         }
 
         if (result.Outcome == ExecuteOutcome.WaitingInput)
@@ -177,19 +172,158 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
             task.WaitingReason = question;
             task.UpdatedAtUtc = now;
             AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.waiting_input", new { role = "Worker", question }, now);
-            return Task.FromResult(new WorkTransition(TaskStatus.WaitingInput, []));
+            return new(TaskStatus.WaitingInput, []);
         }
 
         if (run is not null) run.Status = RunStatus.Finished;
         task.WaitingReason = null;
         task.UpdatedAtUtc = now;
         AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.execution_reported",
-            new { summary = result.Summary ?? "已提交候选成果", report = result.Report }, now);
+            new { summary = result.Summary ?? "已提交候选成果", report = result.Report, artifactId = result.ArtifactId }, now);
+
+        var projectRow = await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct);
+        var project = ConfigurationService.ToDto(projectRow);
+        var reworkAttempt = await db.WorkItems.CountAsync(x => x.TaskId == task.Id && x.Kind == WorkItemKind.Validate && x.Status == WorkItemStatus.Succeeded, ct);
+        var validatePayload = new ValidateWork(task.Id, project, JsonData.Read<BranchReference>(task.SourceBranchJson),
+            task.RequirementVersion, result.ArtifactId, result.WorkspaceGeneration ?? work.Generation,
+            result.BaseRevision ?? run?.BaseRevision ?? "", reworkAttempt);
         var validatePlan = new WorkPlan(WorkItemKind.Validate, $"validate:{task.Id}:{work.Id:N}",
-            JsonData.Element(new { taskId = task.Id, runId = work.RunId, requirementVersion = task.RequirementVersion, result.WorkspaceId, result.BaseRevision, result.Report }),
-            TaskId: task.Id, ProjectId: task.ProjectId, RunId: work.RunId, Generation: work.Generation);
-        return Task.FromResult(new WorkTransition(TaskStatus.Verifying, [validatePlan]));
+            JsonData.Element(validatePayload), TaskId: task.Id, ProjectId: task.ProjectId, RunId: work.RunId,
+            Generation: result.WorkspaceGeneration ?? work.Generation);
+        return new(TaskStatus.Verifying, [validatePlan]);
     }
+
+    private static async Task<WorkTransition> PlanValidateAsync(OrchestrationDbContext db, TaskRecord task, WorkItemRecord work,
+        CompleteWorkRequest completion, DateTimeOffset now, CancellationToken ct)
+    {
+        if (completion.Status == WorkItemStatus.Failed)
+        {
+            var reason = completion.Error?.Detail ?? "验证阶段执行异常";
+            task.WaitingReason = reason;
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.failed", new { role = "Validation", message = reason }, now);
+            return new(TaskStatus.Failed, []);
+        }
+
+        var valWork = JsonData.Read<ValidateWork>(work.PayloadJson);
+        var val = completion.Result.Deserialize<ValidateResult>(JsonData.Options)
+            ?? throw new DomainException("invalid_validation_result", "Missing validation result.");
+
+        if (val.RequirementVersion != task.RequirementVersion)
+        {
+            // Requirement changed while validation was in flight; let newer work govern.
+            return new(null, []);
+        }
+
+        if (!val.Configured)
+        {
+            task.DeliveryStatus = DeliveryStatus.Pending;
+            task.WaitingReason = null;
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.validated",
+                new { configured = false, passed = false, summary = val.Summary, artifactId = val.ArtifactId }, now);
+            return new(TaskStatus.Ready, []);
+        }
+
+        if (val.Passed)
+        {
+            task.WaitingReason = null;
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.validated",
+                new { configured = true, passed = true, summary = val.Summary, artifactId = val.ArtifactId }, now);
+
+            var project = ConfigurationService.ToDto(await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct));
+            if (project.DeliverySettings.Mode == DeliveryMode.Automatic && val.ArtifactId is { } aid)
+            {
+                task.DeliveryStatus = DeliveryStatus.InProgress;
+                var deliverPlan = OrchestrationWorkPlanner.BuildDeliverPlan(task, project, aid, valWork.WorkspaceGeneration,
+                    valWork.BaseRevision, inspectOnly: false, completionSummary: null);
+                return new(TaskStatus.Delivering, [deliverPlan]);
+            }
+
+            task.DeliveryStatus = DeliveryStatus.Pending;
+            return new(TaskStatus.Ready, []);
+        }
+
+        if (valWork.ReworkAttempt < MaxValidationReworkAttempts && task.SelectedAgentProfileId is { } workerId)
+        {
+            var failedCmd = val.Commands.LastOrDefault();
+            var feedback = failedCmd is null
+                ? val.Summary
+                : $"自动验证失败，请修复后重新验证：\n命令：{failedCmd.Executable} {string.Join(' ', failedCmd.Arguments)}\n退出码：{failedCmd.ExitCode}\n输出：\n{Truncate(failedCmd.Output, 3000)}";
+            var reworkInput = new TaskInputRecord
+            {
+                Id = Guid.NewGuid(),
+                TaskId = task.Id,
+                OperationId = Guid.NewGuid(),
+                Kind = TaskInputKind.Rework,
+                Content = feedback,
+                RequirementVersion = task.RequirementVersion,
+                DeliveryStatus = InputDeliveryStatus.Pending,
+                CreatedAtUtc = now
+            };
+            db.TaskInputs.Add(reworkInput);
+            task.WaitingReason = null;
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.validation_rework",
+                new { attempt = valWork.ReworkAttempt + 1, maxAttempts = MaxValidationReworkAttempts, summary = val.Summary }, now);
+
+            var maxGen = await db.WorkItems.Where(x => x.TaskId == task.Id).Select(x => (int?)x.Generation).MaxAsync(ct) ?? valWork.WorkspaceGeneration;
+            var executePlan = await OrchestrationWorkPlanner.BuildExecutePlanAsync(db, task, workerId, maxGen + 1, $"rework:{work.Id:N}", ct);
+            return new(TaskStatus.Queued, [executePlan]);
+        }
+
+        task.WaitingReason = $"自动验证失败且已达到最大返工次数（{MaxValidationReworkAttempts} 次）：{val.Summary}";
+        task.UpdatedAtUtc = now;
+        AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.failed", new { role = "Validation", message = task.WaitingReason }, now);
+        return new(TaskStatus.Failed, []);
+    }
+
+    private static Task<WorkTransition> PlanDeliverAsync(OrchestrationDbContext db, TaskRecord task, WorkItemRecord work,
+        CompleteWorkRequest completion, DateTimeOffset now, CancellationToken ct)
+    {
+        if (completion.Status == WorkItemStatus.Failed)
+        {
+            task.DeliveryStatus = DeliveryStatus.Failed;
+            task.WaitingReason = completion.Error?.Detail ?? "仓库交付失败";
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.delivery_failed", new { message = task.WaitingReason }, now);
+            return Task.FromResult(new WorkTransition(TaskStatus.Ready, []));
+        }
+
+        var result = completion.Result.Deserialize<DeliverResult>(JsonData.Options)
+            ?? throw new DomainException("invalid_delivery_result", "Missing delivery result.");
+
+        if (result.Outcome == DeliveryOutcome.Succeeded)
+        {
+            task.DeliveryStatus = DeliveryStatus.Succeeded;
+            task.WaitingReason = null;
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.delivered",
+                new { target = result.Target, revision = result.Revision, branch = result.Branch, commitMessage = result.CommitMessage, artifactId = result.DeliveryArtifactId }, now);
+            return Task.FromResult(new WorkTransition(TaskStatus.Completed, []));
+        }
+
+        if (result.Outcome == DeliveryOutcome.Uncertain)
+        {
+            task.DeliveryStatus = DeliveryStatus.Uncertain;
+            task.WaitingReason = result.ErrorMessage ?? "交付结果未知，等待核实远端仓库";
+            task.UpdatedAtUtc = now;
+            AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.delivery_uncertain",
+                new { target = result.Target, message = task.WaitingReason }, now);
+            return Task.FromResult(new WorkTransition(TaskStatus.Delivering, []));
+        }
+
+        task.DeliveryStatus = DeliveryStatus.Failed;
+        task.WaitingReason = result.ErrorMessage ?? "仓库交付发生冲突或失败";
+        task.UpdatedAtUtc = now;
+        AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.delivery_failed",
+            new { code = result.ErrorCode, target = result.Target, message = task.WaitingReason }, now);
+        return Task.FromResult(new WorkTransition(TaskStatus.Ready, []));
+    }
+
+    private static string Truncate(string text, int max) =>
+        string.IsNullOrEmpty(text) || text.Length <= max ? text : text[..max] + "\n…（输出已截断）";
 
     internal static void AddTaskEvent(OrchestrationDbContext db, Guid taskId, Guid? runId, Guid? workItemId, string type, object payload, DateTimeOffset now) =>
         db.Events.Add(new()
@@ -302,6 +436,26 @@ internal static class OrchestrationWorkPlanner
             task.WaitingReason));
         return new WorkPlan(WorkItemKind.Execute, $"execute:{task.Id}:{idempotencySuffix}", payload,
             TaskId: task.Id, AgentProfileId: worker.Id, ProjectId: project.Id, Generation: Math.Max(1, generation));
+    }
+
+    public static WorkPlan BuildDeliverPlan(TaskRecord task, ProjectDto project, Guid artifactId, int workspaceGeneration,
+        string baseRevision, bool inspectOnly, string? completionSummary)
+    {
+        var branch = JsonData.Read<BranchReference>(task.SourceBranchJson);
+        var target = !string.IsNullOrWhiteSpace(project.DeliverySettings.Target)
+            ? project.DeliverySettings.Target!.Trim()
+            : project.RepositoryType == RepositoryType.Svn
+                ? branch.Key
+                : $"task/{task.Id:N}/g{workspaceGeneration}";
+        var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{task.Id:N}:{artifactId:N}:{target}"));
+        var deliveryKey = Convert.ToHexString(keyBytes)[..12].ToLowerInvariant();
+        var deliverPayload = new DeliverWork(TaskProjection.ToTaskDto(task), project, artifactId, task.RequirementVersion,
+            deliveryKey, target, workspaceGeneration, baseRevision, inspectOnly, completionSummary);
+        var idempotencyKey = inspectOnly
+            ? $"deliver-inspect:{task.Id}:{artifactId:N}:{DateTimeOffset.UtcNow.UtcTicks}"
+            : $"deliver:{task.Id}:{artifactId:N}:{deliveryKey}";
+        return new WorkPlan(WorkItemKind.Deliver, idempotencyKey, JsonData.Element(deliverPayload),
+            TaskId: task.Id, ProjectId: task.ProjectId, RunId: task.CurrentRunId, Generation: workspaceGeneration);
     }
 
     private static bool MatchesProjectVersion(RunRecord? run, int projectVersion)

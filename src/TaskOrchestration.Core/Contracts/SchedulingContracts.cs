@@ -11,7 +11,16 @@ public sealed record ExecuteWork(TaskDto Task, ProjectDto Project, AgentProfileD
     string? ExistingBaseRevision, long PreviousActiveElapsedMilliseconds, string? HandoffSummary);
 public sealed record ExecutionReportDto(string Outcome, string Summary, string[] Artifacts, string[] Validation, string[] Blockers, string? Question);
 public sealed record ExecuteResult(ExecuteOutcome Outcome, string? Summary, string? Question, string? SessionId,
-    Guid? WorkspaceId, int? WorkspaceGeneration, string? BaseRevision, long ActiveElapsedMilliseconds, ExecutionReportDto? Report);
+    Guid? WorkspaceId, int? WorkspaceGeneration, string? BaseRevision, long ActiveElapsedMilliseconds,
+    ExecutionReportDto? Report, Guid? ArtifactId = null);
+public sealed record ValidateWork(Guid TaskId, ProjectDto Project, BranchReference Branch, int RequirementVersion,
+    Guid? ArtifactId, int WorkspaceGeneration, string BaseRevision, int ReworkAttempt);
+public sealed record ValidateResult(Guid? ArtifactId, int RequirementVersion, bool Configured, bool Passed,
+    ValidationCommandResultDto[] Commands, string[] UnverifiedReasons, string Summary, Guid? ValidationArtifactId = null);
+public sealed record DeliverWork(TaskDto Task, ProjectDto Project, Guid ArtifactId, int RequirementVersion,
+    string DeliveryKey, string Target, int WorkspaceGeneration, string BaseRevision, bool InspectOnly, string? CompletionSummary);
+public sealed record DeliverResult(DeliveryOutcome Outcome, string Target, string? Revision, string? Branch,
+    string? CommitMessage, string? ErrorCode, string? ErrorMessage, Guid? DeliveryArtifactId = null);
 public sealed record ReserveWorkspaceRequest(LeaseReference Lease, Guid TaskId, Guid RunId, int Generation, ProjectDto Project,
     BranchReference Branch, string BaseRevision, string Context);
 public sealed record WorkspaceReservationDto(Guid WorkspaceId, int Generation, string Path, string State);

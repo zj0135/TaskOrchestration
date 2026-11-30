@@ -192,6 +192,17 @@ export interface CreateTaskRequest {
   attachmentIds: Array<string>
 }
 
+export interface DeliverResult {
+  outcome: DeliveryOutcome
+  target: string
+  revision: string | null
+  branch: string | null
+  commitMessage: string | null
+  errorCode: string | null
+  errorMessage: string | null
+  deliveryArtifactId: string | null
+}
+
 export interface DeliverTaskRequest {
   operationId: string
   expectedVersion: number
@@ -200,7 +211,34 @@ export interface DeliverTaskRequest {
   confirmUnverifiedCriteria: boolean
 }
 
+export interface DeliverWork {
+  task: TaskDto
+  project: ProjectDto
+  artifactId: string
+  requirementVersion: number
+  deliveryKey: string
+  target: string
+  workspaceGeneration: number
+  baseRevision: string
+  inspectOnly: boolean
+  completionSummary: string | null
+}
+
 export type DeliveryMode = 'Manual' | 'Automatic'
+
+export type DeliveryOutcome = 'Succeeded' | 'Conflict' | 'Uncertain' | 'Failed'
+
+export interface DeliveryRecordDto {
+  artifactId: string
+  target: string
+  mode: DeliveryMode
+  status: DeliveryStatus
+  revision: string | null
+  branch: string | null
+  commitMessage: string | null
+  errorMessage: string | null
+  deliveredAtUtc: string | null
+}
 
 export interface DeliverySettings {
   mode: DeliveryMode
@@ -245,6 +283,7 @@ export interface ExecuteResult {
   baseRevision: string | null
   activeElapsedMilliseconds: number
   report: ExecutionReportDto | null
+  artifactId: string | null
 }
 
 export interface ExecuteWork {
@@ -277,6 +316,29 @@ export interface FileChangeDto {
   kind: ChangeKind
   isBinary: boolean
   hasPropertyChanges: boolean
+  addedLines: number
+  deletedLines: number
+  beforeSizeBytes: string
+  afterSizeBytes: string
+  truncated: boolean
+}
+
+export interface FileDiffDto {
+  artifactId: string
+  fileId: string
+  path: string
+  previousPath: string | null
+  kind: ChangeKind
+  isBinary: boolean
+  hasPropertyChanges: boolean
+  beforeText: string | null
+  afterText: string | null
+  unifiedDiff: string | null
+  truncated: boolean
+  beforeSizeBytes: string
+  afterSizeBytes: string
+  beforeProperties: Record<string, string>
+  afterProperties: Record<string, string>
 }
 
 export interface HealthResponse {
@@ -517,6 +579,8 @@ export interface TaskCardDto {
 export interface TaskChangesDto {
   taskId: string
   artifactId: string | null
+  requirementVersion: number
+  baseRevision: string | null
   changes: Array<FileChangeDto>
   addedLines: number
   deletedLines: number
@@ -534,6 +598,7 @@ export interface TaskDetailDto {
   eventCursor: string | null
   currentArtifactId: string | null
   validationSummary: string | null
+  delivery: DeliveryRecordDto | null
 }
 
 export interface TaskDto {
@@ -602,8 +667,10 @@ export interface TaskValidationDto {
   artifactId: string | null
   requirementVersion: number
   configured: boolean
+  passed: boolean
   status: string
   commands: Array<ValidationCommandResultDto>
+  unverifiedReasons: Array<string>
   message: string | null
 }
 
@@ -624,9 +691,32 @@ export interface UpdateRunStateRequest {
   baseRevision: string | null
 }
 
+export interface ValidateResult {
+  artifactId: string | null
+  requirementVersion: number
+  configured: boolean
+  passed: boolean
+  commands: Array<ValidationCommandResultDto>
+  unverifiedReasons: Array<string>
+  summary: string
+  validationArtifactId: string | null
+}
+
+export interface ValidateWork {
+  taskId: string
+  project: ProjectDto
+  branch: BranchReference
+  requirementVersion: number
+  artifactId: string | null
+  workspaceGeneration: number
+  baseRevision: string
+  reworkAttempt: number
+}
+
 export interface ValidationCommandResultDto {
   executable: string
   arguments: Array<string>
+  workingDirectory: string | null
   exitCode: number
   durationMilliseconds: number
   output: string

@@ -55,5 +55,26 @@ public static class RunnerEndpoints
             var (metadata, path) = await attachments.OpenAsync(id, ct);
             return Results.File(path, metadata.ContentType, metadata.Name);
         });
+        app.MapPost(ApiRoutes.RegisterArtifact, async (HttpRequest request, WorkQueue queue, ArtifactService artifacts, CancellationToken ct) =>
+        {
+            if (!request.HasFormContentType) throw new DomainException("validation_failed", "Multipart form data is required.");
+            var form = await request.ReadFormAsync(ct);
+            var lease = System.Text.Json.JsonSerializer.Deserialize<LeaseReference>(form["lease"].ToString(), JsonData.Options)
+                ?? throw new DomainException("validation_failed", "Missing lease.");
+            await queue.EnsureValidLeaseAsync(lease, ct);
+            var taskId = Guid.Parse(form["taskId"].ToString());
+            var runId = Guid.Parse(form["runId"].ToString());
+            var kind = Enum.Parse<ArtifactKind>(form["kind"].ToString());
+            var reqVer = int.Parse(form["requirementVersion"].ToString(), System.Globalization.CultureInfo.InvariantCulture);
+            var revision = form["revision"].ToString();
+            var name = form["name"].ToString();
+            var contentType = form["contentType"].ToString();
+            var sha256 = form["sha256"].ToString();
+            var lengthBytes = long.Parse(form["lengthBytes"].ToString(), System.Globalization.CultureInfo.InvariantCulture);
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault()
+                ?? throw new DomainException("validation_failed", "Missing artifact file.");
+            await using var stream = file.OpenReadStream();
+            return await artifacts.RegisterAsync(taskId, runId, kind, reqVer, revision, name, contentType, sha256, lengthBytes, stream, ct);
+        }).DisableAntiforgery();
     }
 }

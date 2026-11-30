@@ -16,6 +16,7 @@ public enum PermissionPolicy { AllowOnce, Reject }
 public enum DeliveryMode { Manual, Automatic }
 public enum ChangeKind { Added, Modified, Deleted, Renamed, Copied, PropertyChanged }
 public enum ExecuteOutcome { ReadyForValidation, WaitingInput, Failed }
+public enum DeliveryOutcome { Succeeded, Conflict, Uncertain, Failed }
 
 public static class TaskPresentation
 {

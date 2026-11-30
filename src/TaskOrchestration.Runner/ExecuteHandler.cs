@@ -4,6 +4,7 @@ using System.Text.Json;
 using TaskOrchestration.Core.Abstractions;
 using TaskOrchestration.Core.Contracts;
 using TaskOrchestration.Infrastructure.Acp;
+using TaskOrchestration.Infrastructure.Artifacts;
 using TaskOrchestration.Infrastructure.Configuration;
 using TaskOrchestration.Infrastructure.Repositories;
 using TaskOrchestration.Infrastructure.Workspaces;
@@ -142,8 +143,29 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                         : report.Outcome.Equals("failed", StringComparison.OrdinalIgnoreCase)
                             ? ExecuteOutcome.Failed
                             : ExecuteOutcome.ReadyForValidation;
+
+                    Guid? artifactId = null;
+                    if (outcome == ExecuteOutcome.ReadyForValidation)
+                    {
+                        var collected = await adapter.CollectChangesAsync(task.SourceBranch, baseRevision, handle.CodePath, activeStop.Token);
+                        var newId = Guid.NewGuid();
+                        var tempDir = Path.Combine(paths.Root, "runner", "tmp-artifacts");
+                        var (zipPath, sha, len, manifest) = await ArtifactPackage.CreateChangeSetZipAsync(
+                            newId, task.Id, runId, task.RequirementVersion, report.Summary, collected, tempDir, activeStop.Token);
+                        try
+                        {
+                            var uploaded = await api.UploadArtifactAsync(work.Lease, task.Id, runId, ArtifactKind.ChangeSet,
+                                task.RequirementVersion, collected.CurrentRevision ?? baseRevision,
+                                $"{task.DisplayNumber}-v{task.RequirementVersion}-changes.zip", "application/zip",
+                                sha, len, zipPath, activeStop.Token);
+                            artifactId = uploaded.Id;
+                            await pump.AppendAsync("artifact.collected", new { artifactId = uploaded.Id, fileCount = manifest.Files.Length, added = manifest.AddedLines, deleted = manifest.DeletedLines });
+                        }
+                        finally { if (File.Exists(zipPath)) File.Delete(zipPath); }
+                    }
+
                     var result = new ExecuteResult(outcome, report.Summary, report.Question, sessionId,
-                        reservation.WorkspaceId, generation, baseRevision, totalElapsed, report);
+                        reservation.WorkspaceId, generation, baseRevision, totalElapsed, report, artifactId);
                     return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId,
                         new(WorkItemStatus.Succeeded, JsonSerializer.SerializeToElement(result, ContractJson.Create()), null, false),
                         () => processExitConfirmed = true, processExitConfirmed);

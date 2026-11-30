@@ -2,10 +2,10 @@
 **/obj/
 **/node_modules/
 **/dist/
-.tools/
-data/
-artifacts/
-TestResults/
+/.tools/
+/data/
+/artifacts/
+/TestResults/
 .vs/
 .idea/
 *.user
@@ -15,7 +15,7 @@ TestResults/
 !.env.example
 *.log
 # Local verification assets are intentionally excluded from source control.
-tests/
+/tests/
 tools/TaskOrchestration.AcpProbe/
 tools/acp/
 tools/smoke/

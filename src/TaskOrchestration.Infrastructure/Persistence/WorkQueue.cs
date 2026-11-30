@@ -83,10 +83,13 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
             var touchedTasks = new HashSet<Guid>();
             var candidates = await db.WorkItems.Where(x => x.Status == WorkItemStatus.Pending && x.AvailableAtUtc <= now && request.SupportedKinds.Contains(x.Kind))
                 .OrderByDescending(x => x.Kind == WorkItemKind.Dispatch).ThenBy(x => x.AvailableAtUtc).ThenBy(x => x.CreatedAtUtc).ToListAsync(ct);
+            var activeDeliverTargets = new HashSet<string>(active.Select(DeliveryTargetKey).Where(k => k is not null)!, StringComparer.OrdinalIgnoreCase);
             foreach (var work in candidates)
             {
                 if (total >= settings.MaxConcurrentRuns || claimed.Count >= request.AvailableSlots) break;
                 if (work.Kind != WorkItemKind.Dispatch && ordinary >= settings.MaxConcurrentRuns - settings.DispatcherReservedSlots) continue;
+                var deliverTarget = DeliveryTargetKey(work);
+                if (deliverTarget is not null && activeDeliverTargets.Contains(deliverTarget)) continue;
                 AgentProfileDto? profile = null;
                 if (work.AgentProfileId is { } agentId)
                 {
@@ -136,6 +139,7 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
                     }
                 }
                 active.Add(work); total++; if (work.Kind != WorkItemKind.Dispatch) ordinary++;
+                if (deliverTarget is not null) activeDeliverTargets.Add(deliverTarget);
                 claimed.Add(new(ToDto(work), Lease(work), leaseExpiry, effective));
                 events.Add(AddEvent(db, work, "work.claimed", new { request.RunnerId, work.Generation }));
             }
@@ -403,6 +407,16 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         if (active is not null) row.ActiveWorkJson = active;
     }
     private static LeaseReference Lease(WorkItemRecord row) => new(row.Id, row.LeaseOwner!, row.Generation, row.LeaseToken!.Value);
+    private static string? DeliveryTargetKey(WorkItemRecord row)
+    {
+        if (row.Kind != WorkItemKind.Deliver) return null;
+        try
+        {
+            var dw = JsonData.Read<DeliverWork>(row.PayloadJson);
+            return $"{dw.Project.RepositoryType}:{dw.Project.RepositoryUrl.TrimEnd('/')}:{dw.Target.Trim()}";
+        }
+        catch { return null; }
+    }
     internal static WorkItemDto ToDto(WorkItemRecord row) => new(row.Id, row.TaskId, row.Kind, row.Generation, row.Status, row.AvailableAtUtc, row.IdempotencyKey,
         row.RunId, JsonData.Read<System.Text.Json.JsonElement>(row.PayloadJson), row.RetryCount, row.Version);
     private static OperationDto ToOperation(WorkItemRecord row) => new(row.Id, row.Kind, row.Status,

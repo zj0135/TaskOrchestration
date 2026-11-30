@@ -18,6 +18,8 @@ builder.Services.AddSingleton(builder.Configuration.GetSection("Repositories").G
 builder.Services.AddSingleton<IWorkHandler, BranchQueryHandler>();
 builder.Services.AddSingleton<IWorkHandler, DispatchHandler>();
 builder.Services.AddSingleton<IWorkHandler, ExecuteHandler>();
+builder.Services.AddSingleton<IWorkHandler, ValidateHandler>();
+builder.Services.AddSingleton<IWorkHandler, DeliverHandler>();
 builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(45));
 builder.Services.AddHostedService<RunnerService>();
 await builder.Build().RunAsync();

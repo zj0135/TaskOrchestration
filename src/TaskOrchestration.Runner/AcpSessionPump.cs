@@ -50,10 +50,14 @@ internal sealed class AcpSessionPump
 
         try
         {
-            await foreach (var item in reader.ReadAllAsync(ct))
+            while (await reader.WaitToReadAsync(ct))
             {
                 lock (gate) activeHandlers++;
-                try { await HandleEventAsync(item); }
+                try
+                {
+                    if (reader.TryRead(out var item))
+                        await HandleEventAsync(item);
+                }
                 finally
                 {
                     TaskCompletionSource? toNotify = null;

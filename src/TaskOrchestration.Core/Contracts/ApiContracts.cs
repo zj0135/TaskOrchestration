@@ -49,6 +49,8 @@ public static class ApiRoutes
     public const string Cancel = "/api/tasks/{id:guid}/cancel";
     public const string Retry = "/api/tasks/{id:guid}/retry";
     public const string Deliver = "/api/tasks/{id:guid}/deliver";
+    public const string VerifyDelivery = "/api/tasks/{id:guid}/deliver/verify";
+    public const string ContinueTask = "/api/tasks/{id:guid}/continue";
     public const string Events = "/api/tasks/{id:guid}/events";
     public const string Runs = "/api/tasks/{id:guid}/runs";
     public const string Artifacts = "/api/tasks/{id:guid}/artifacts";

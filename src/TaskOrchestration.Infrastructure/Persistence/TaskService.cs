@@ -6,7 +6,7 @@ using TaskStatus = TaskOrchestration.Core.Contracts.TaskStatus;
 
 namespace TaskOrchestration.Infrastructure.Persistence;
 
-public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvider clock, ITaskEventNotifier? notifier = null)
+public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvider clock, ITaskEventNotifier? notifier = null, ArtifactService? artifacts = null)
 {
     private DateTimeOffset Now => clock.GetUtcNow();
 
@@ -88,9 +88,9 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
             if (await OrchestrationWorkPlanner.TryBuildDispatchPlanAsync(db, task, $"create:{task.RequirementVersion}", now, ct) is { } plan)
                 queue.AddWork(db, plan);
 
+            await db.SaveChangesAsync(ct);
             var result = TaskProjection.ToTaskDto(task);
             Receipts.Add(db, request.OperationId, scope, request, result);
-            await db.SaveChangesAsync(ct);
             var newEvents = db.Events.Local.Where(e => e.TaskId == task.Id).Select(TaskProjection.ToEventDto).ToArray();
             var cards = await TaskProjection.BuildCardsAsync(db, [task], ct);
             return (result, new TaskNotificationBatch(newEvents, cards));
@@ -152,10 +152,40 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
         var inputs = (await db.TaskInputs.AsNoTracking().Where(x => x.TaskId == id).OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
             .Select(TaskProjection.ToInputDto).ToArray();
         var maxEventId = await db.Events.AsNoTracking().Where(x => x.TaskId == id).Select(x => (long?)x.EventId).MaxAsync(ct);
-        var artifact = await db.Artifacts.AsNoTracking().Where(x => x.TaskId == id).OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+        var artifact = await db.Artifacts.AsNoTracking().Where(x => x.TaskId == id && x.Kind == ArtifactKind.ChangeSet)
+            .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+
+        string? validationSummary = null;
+        if (artifacts is not null)
+        {
+            var val = await artifacts.GetValidationAsync(id, artifact?.Id, ct);
+            validationSummary = val.Message;
+        }
+
+        DeliveryRecordDto? delivery = null;
+        var projectConfig = ConfigurationService.ToDto(project);
+        var deliveryArtifact = await db.Artifacts.AsNoTracking().Where(x => x.TaskId == id && x.Kind == ArtifactKind.Delivery)
+            .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+        if (deliveryArtifact is not null && File.Exists(deliveryArtifact.Path))
+        {
+            var dr = JsonData.Read<DeliverResult>(await File.ReadAllTextAsync(deliveryArtifact.Path, ct));
+            delivery = new(artifact?.Id ?? deliveryArtifact.Id, dr.Target, projectConfig.DeliverySettings.Mode,
+                task.DeliveryStatus, dr.Revision, dr.Branch, dr.CommitMessage, dr.ErrorMessage ?? task.WaitingReason, deliveryArtifact.CreatedAtUtc);
+        }
+        else if (artifact is not null)
+        {
+            var target = !string.IsNullOrWhiteSpace(projectConfig.DeliverySettings.Target)
+                ? projectConfig.DeliverySettings.Target!.Trim()
+                : project.RepositoryType == RepositoryType.Svn
+                    ? JsonData.Read<BranchReference>(task.SourceBranchJson).Key
+                    : $"task/{task.Id:N}";
+            delivery = new(artifact.Id, target, projectConfig.DeliverySettings.Mode,
+                task.DeliveryStatus, null, null, null, task.DeliveryStatus == DeliveryStatus.Failed || task.DeliveryStatus == DeliveryStatus.Uncertain ? task.WaitingReason : null, null);
+        }
+
         return new(TaskProjection.ToTaskDto(task), project.Name, project.RepositoryType, agentName,
             TaskProjection.DisplayStage(task), attachments, inputs,
-            maxEventId?.ToString(CultureInfo.InvariantCulture), artifact?.Id, null);
+            maxEventId?.ToString(CultureInfo.InvariantCulture), artifact?.Id, validationSummary, delivery);
     }
 
     public async Task<EventPage> GetEventsAsync(Guid id, string? after = null, int limit = 200, CancellationToken ct = default)
@@ -202,20 +232,200 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
 
     public async Task<TaskChangesDto> GetChangesAsync(Guid id, Guid? artifactId = null, CancellationToken ct = default)
     {
+        if (artifacts is not null) return await artifacts.GetChangesAsync(id, artifactId, ct);
         await using var db = store.CreateContext();
         if (!await db.Tasks.AnyAsync(x => x.Id == id, ct)) throw ConfigurationService.NotFound("Task");
-        return new(id, artifactId, [], 0, 0, "代码变更收集将在 M4 成果与验证阶段接入。");
+        return new(id, artifactId, 0, null, [], 0, 0, "尚未收集到代码变更成果。");
     }
 
     public async Task<TaskValidationDto> GetValidationAsync(Guid id, Guid? artifactId = null, CancellationToken ct = default)
     {
+        if (artifacts is not null) return await artifacts.GetValidationAsync(id, artifactId, ct);
         await using var db = store.CreateContext();
         var task = await db.Tasks.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw ConfigurationService.NotFound("Task");
         var project = ConfigurationService.ToDto(await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct));
         var configured = project.ValidationCommands.Length > 0;
-        return new(id, artifactId, task.RequirementVersion, configured, configured ? "Pending" : "NotConfigured", [],
-            configured ? "自动验证将在实施提交候选成果后执行（M4 接入）。" : "项目未配置自动验证命令。");
+        return new(id, artifactId, task.RequirementVersion, configured, false, configured ? "Pending" : "NotConfigured", [],
+            configured ? ["等待自动验证执行。"] : ["项目未配置自动验证命令。"],
+            configured ? "等待自动验证执行。" : "项目未配置自动验证命令。");
+    }
+
+    public async Task<TaskDto> DeliverAsync(Guid id, DeliverTaskRequest request, CancellationToken ct = default)
+    {
+        var (dto, batch) = await store.WriteAsync(async db =>
+        {
+            var scope = $"task:deliver:{id}";
+            if (await Receipts.FindAsync<TaskDto>(db, request.OperationId, scope, request, ct) is { } previous)
+                return (previous, new TaskNotificationBatch([], []));
+
+            var task = await db.Tasks.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Task");
+            Receipts.CheckVersion(task.Version, request.ExpectedVersion);
+            var allowed = TaskPresentation.AllowedActions(task.Status, task.CancellationRequested, task.DeliveryStatus);
+            ConfigurationService.Require(allowed.Contains(TaskAction.Deliver), "当前任务状态不允许发起交付。");
+            if (request.RequirementVersion != task.RequirementVersion)
+                throw new DomainException("requirement_version_mismatch", "需求已更新，请等待基于最新需求验证通过后再交付。", 409);
+
+            var latestArtifact = await db.Artifacts.AsNoTracking()
+                .Where(x => x.TaskId == id && x.Kind == ArtifactKind.ChangeSet)
+                .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct)
+                ?? throw new DomainException("artifact_not_found", "尚未生成可交付的变更成果。");
+            if (latestArtifact.Id != request.ArtifactId || latestArtifact.RequirementVersion != task.RequirementVersion)
+                throw new DomainException("artifact_stale", "当前选择的成果已过期，不能用于交付。", 409);
+
+            var validationArtifact = await db.Artifacts.AsNoTracking()
+                .Where(x => x.TaskId == id && x.Kind == ArtifactKind.Validation)
+                .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+            ValidateResult? valResult = null;
+            if (validationArtifact is not null && File.Exists(validationArtifact.Path))
+                valResult = JsonData.Read<ValidateResult>(await File.ReadAllTextAsync(validationArtifact.Path, ct));
+
+            if (valResult is null || valResult.ArtifactId != latestArtifact.Id || valResult.RequirementVersion != task.RequirementVersion)
+                throw new DomainException("validation_missing", "当前成果尚未完成对应需求版本的验证。");
+            if (valResult.Configured && !valResult.Passed)
+                throw new DomainException("validation_failed", "自动验证未通过，不能交付。");
+            if (!valResult.Configured && !request.ConfirmUnverifiedCriteria)
+                throw new DomainException("unverified_criteria_confirmation_required", "项目未配置自动验证命令，请先确认验收条件后再交付。");
+
+            var project = ConfigurationService.ToDto(await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct));
+            var workspace = await db.Workspaces.AsNoTracking()
+                .Where(x => x.TaskId == id && x.State == "Ready")
+                .OrderByDescending(x => x.Generation).FirstOrDefaultAsync(ct)
+                ?? throw new DomainException("workspace_missing", "未找到可用于交付的已准备工作区。");
+            var execReport = await db.Events.AsNoTracking()
+                .Where(x => x.TaskId == id && x.Type == "task.execution_reported")
+                .OrderByDescending(x => x.EventId).FirstOrDefaultAsync(ct);
+            string? summary = null;
+            if (execReport is not null)
+            {
+                try { summary = JsonData.Read<JsonElement>(execReport.PayloadJson).GetProperty("summary").GetString(); } catch { }
+            }
+
+            var now = Now;
+            task.Status = TaskStatus.Delivering;
+            task.DeliveryStatus = DeliveryStatus.InProgress;
+            task.WaitingReason = null;
+            task.UpdatedAtUtc = now;
+
+            var plan = OrchestrationWorkPlanner.BuildDeliverPlan(task, project, latestArtifact.Id, workspace.Generation,
+                workspace.BaseRevision, inspectOnly: false, completionSummary: summary);
+            if (!await db.WorkItems.AnyAsync(x => x.IdempotencyKey == plan.IdempotencyKey, ct))
+                queue.AddWork(db, plan);
+
+            OrchestrationCompletionPolicy.AddTaskEvent(db, task.Id, task.CurrentRunId, null, "task.delivery_requested",
+                new { artifactId = latestArtifact.Id, requirementVersion = task.RequirementVersion }, now);
+
+            await db.SaveChangesAsync(ct);
+            var result = TaskProjection.ToTaskDto(task);
+            Receipts.Add(db, request.OperationId, scope, request, result);
+            var newEvents = db.Events.Local.Where(e => e.TaskId == task.Id).Select(TaskProjection.ToEventDto).ToArray();
+            var cards = await TaskProjection.BuildCardsAsync(db, [task], ct);
+            return (result, new TaskNotificationBatch(newEvents, cards));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return dto;
+    }
+
+    public async Task<TaskDto> VerifyDeliveryAsync(Guid id, TaskMutationRequest request, CancellationToken ct = default)
+    {
+        var (dto, batch) = await store.WriteAsync(async db =>
+        {
+            var scope = $"task:deliver-verify:{id}";
+            if (await Receipts.FindAsync<TaskDto>(db, request.OperationId, scope, request, ct) is { } previous)
+                return (previous, new TaskNotificationBatch([], []));
+
+            var task = await db.Tasks.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Task");
+            Receipts.CheckVersion(task.Version, request.ExpectedVersion);
+            ConfigurationService.Require(task.DeliveryStatus == DeliveryStatus.Uncertain, "当前任务没有待核实的交付记录。");
+
+            var latestArtifact = await db.Artifacts.AsNoTracking()
+                .Where(x => x.TaskId == id && x.Kind == ArtifactKind.ChangeSet)
+                .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct)
+                ?? throw new DomainException("artifact_not_found", "未找到交付关联的变更成果。");
+            var project = ConfigurationService.ToDto(await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct));
+            var workspace = await db.Workspaces.AsNoTracking()
+                .Where(x => x.TaskId == id && x.State == "Ready")
+                .OrderByDescending(x => x.Generation).FirstOrDefaultAsync(ct)
+                ?? throw new DomainException("workspace_missing", "未找到可用工作区。");
+
+            var now = Now;
+            task.UpdatedAtUtc = now;
+            var plan = OrchestrationWorkPlanner.BuildDeliverPlan(task, project, latestArtifact.Id, workspace.Generation,
+                workspace.BaseRevision, inspectOnly: true, completionSummary: null);
+            queue.AddWork(db, plan);
+            OrchestrationCompletionPolicy.AddTaskEvent(db, task.Id, task.CurrentRunId, null, "task.delivery_verify_requested",
+                new { artifactId = latestArtifact.Id }, now);
+
+            await db.SaveChangesAsync(ct);
+            var result = TaskProjection.ToTaskDto(task);
+            Receipts.Add(db, request.OperationId, scope, request, result);
+            var newEvents = db.Events.Local.Where(e => e.TaskId == task.Id).Select(TaskProjection.ToEventDto).ToArray();
+            var cards = await TaskProjection.BuildCardsAsync(db, [task], ct);
+            return (result, new TaskNotificationBatch(newEvents, cards));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return dto;
+    }
+
+    public async Task<TaskDto> ContinueAsync(Guid id, ContinueTaskRequest request, CancellationToken ct = default)
+    {
+        var (dto, batch) = await store.WriteAsync(async db =>
+        {
+            var scope = $"task:continue:{id}";
+            if (await Receipts.FindAsync<TaskDto>(db, request.OperationId, scope, request, ct) is { } previous)
+                return (previous, new TaskNotificationBatch([], []));
+
+            var task = await db.Tasks.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Task");
+            Receipts.CheckVersion(task.Version, request.ExpectedVersion);
+            var allowed = TaskPresentation.AllowedActions(task.Status, task.CancellationRequested, task.DeliveryStatus);
+            ConfigurationService.Require(allowed.Contains(TaskAction.Continue) || allowed.Contains(TaskAction.AddInput), "当前任务状态不允许发起继续修改。");
+            if (request.RequirementVersion != task.RequirementVersion)
+                throw new DomainException("requirement_version_mismatch", "任务需求已变更，请刷新后重试。", 409);
+
+            var instructions = (request.Instructions ?? "").Trim();
+            ConfigurationService.Require(instructions.Length is > 0 and <= TaskLimits.InputMaxLength, $"修改说明必填且不超过 {TaskLimits.InputMaxLength} 字。");
+
+            var now = Now;
+            task.RequirementVersion++;
+            task.DeliveryStatus = DeliveryStatus.None;
+            task.WaitingReason = null;
+            task.UpdatedAtUtc = now;
+
+            var input = new TaskInputRecord
+            {
+                Id = Guid.NewGuid(),
+                TaskId = task.Id,
+                OperationId = request.OperationId,
+                Kind = TaskInputKind.Continue,
+                Content = instructions,
+                RequirementVersion = task.RequirementVersion,
+                DeliveryStatus = InputDeliveryStatus.Pending,
+                CreatedAtUtc = now
+            };
+            db.TaskInputs.Add(input);
+            OrchestrationCompletionPolicy.AddTaskEvent(db, task.Id, task.CurrentRunId, null, "task.input_added",
+                new { inputId = input.Id, kind = input.Kind, content = input.Content, requirementVersion = task.RequirementVersion }, now);
+
+            var pendingValidate = await db.WorkItems.Where(x => x.TaskId == task.Id && x.Kind == WorkItemKind.Validate && x.Status == WorkItemStatus.Pending).ToListAsync(ct);
+            foreach (var v in pendingValidate) { v.Status = WorkItemStatus.Cancelled; v.ProcessExitConfirmed = true; }
+
+            if (task.SelectedAgentProfileId is { } workerId)
+            {
+                var maxGen = await db.WorkItems.Where(x => x.TaskId == task.Id).Select(x => (int?)x.Generation).MaxAsync(ct) ?? 1;
+                var plan = await OrchestrationWorkPlanner.BuildExecutePlanAsync(db, task, workerId, maxGen + 1, $"continue:{input.Id:N}", ct);
+                task.Status = TaskStatus.Queued;
+                queue.AddWork(db, plan);
+            }
+
+            await db.SaveChangesAsync(ct);
+            var result = TaskProjection.ToTaskDto(task);
+            Receipts.Add(db, request.OperationId, scope, request, result);
+            var newEvents = db.Events.Local.Where(e => e.TaskId == task.Id).Select(TaskProjection.ToEventDto).ToArray();
+            var cards = await TaskProjection.BuildCardsAsync(db, [task], ct);
+            return (result, new TaskNotificationBatch(newEvents, cards));
+        }, ct);
+        await NotifySafeAsync(batch);
+        return dto;
     }
 
     public async Task<TaskInputDto> AddInputAsync(Guid id, TaskInputRequest request, CancellationToken ct = default)
@@ -362,9 +572,9 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
             }
             task.UpdatedAtUtc = now;
 
+            await db.SaveChangesAsync(ct);
             var result = TaskProjection.ToTaskDto(task);
             Receipts.Add(db, request.OperationId, scope, request, result);
-            await db.SaveChangesAsync(ct);
             var newEvents = db.Events.Local.Where(e => e.TaskId == task.Id).Select(TaskProjection.ToEventDto).ToArray();
             var cards = await TaskProjection.BuildCardsAsync(db, [task], ct);
             return (result, new TaskNotificationBatch(newEvents, cards));
@@ -407,9 +617,9 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
 
             OrchestrationCompletionPolicy.AddTaskEvent(db, task.Id, null, null, "task.retried", new { status = task.Status }, now);
 
+            await db.SaveChangesAsync(ct);
             var result = TaskProjection.ToTaskDto(task);
             Receipts.Add(db, request.OperationId, scope, request, result);
-            await db.SaveChangesAsync(ct);
             var newEvents = db.Events.Local.Where(e => e.TaskId == task.Id).Select(TaskProjection.ToEventDto).ToArray();
             var cards = await TaskProjection.BuildCardsAsync(db, [task], ct);
             return (result, new TaskNotificationBatch(newEvents, cards));
