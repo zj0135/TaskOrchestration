@@ -23,15 +23,18 @@ import {
   taskStatusMeta,
   type BadgeTone,
 } from '../composables/tasks'
+import { useFeedback } from '../stores/feedback'
 import EventTimeline from '../components/EventTimeline.vue'
 import RepositoryBadge from '../components/RepositoryBadge.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import TaskInputComposer from '../components/TaskInputComposer.vue'
+import UiModal from '../components/UiModal.vue'
 
 type TabKey = 'progress' | 'changes' | 'validation' | 'runs'
 
 const route = useRoute()
 const router = useRouter()
+const feedback = useFeedback()
 
 const taskId = computed(() => String(route.params.id || ''))
 const activeTab = computed<TabKey>(() => {
@@ -245,6 +248,16 @@ function inspectRun(runId: string) {
 
 async function stopTask() {
   if (!detail.value || actionBusy.value || !canCancel.value) return
+  const ok = await feedback.confirm({
+    title: `停止执行 ${detail.value.task.displayNumber}？`,
+    message: '系统将发送协作取消信号，并在等待宽限期后终止关联进程树。',
+    detail: detail.value.task.title,
+    confirmText: '确认停止执行',
+    cancelText: '继续运行',
+    tone: 'danger',
+  })
+  if (!ok) return
+
   if (cancelVersion !== detail.value.task.version || !cancelOpId) {
     cancelVersion = detail.value.task.version
     cancelOpId = crypto.randomUUID()
@@ -257,10 +270,13 @@ async function stopTask() {
       expectedVersion: cancelVersion,
     })
     cancelOpId = ''
+    feedback.warning('已发送停止执行请求，等待 Runner 确认退出。', '已请求取消')
     await loadSnapshot()
     await catchUpEvents()
   } catch (e) {
-    actionError.value = message(e)
+    const msg = message(e)
+    actionError.value = msg
+    feedback.error(msg, '停止失败')
   } finally {
     actionBusy.value = false
   }
@@ -268,6 +284,15 @@ async function stopTask() {
 
 async function retryTask() {
   if (!detail.value || actionBusy.value || !canRetry.value) return
+  const ok = await feedback.confirm({
+    title: `重试运行 ${detail.value.task.displayNumber}？`,
+    message: '将创建新的执行轮次并重新进入编排队列。',
+    confirmText: '发起重试',
+    cancelText: '取消',
+    tone: 'primary',
+  })
+  if (!ok) return
+
   if (retryVersion !== detail.value.task.version || !retryOpId) {
     retryVersion = detail.value.task.version
     retryOpId = crypto.randomUUID()
@@ -280,10 +305,13 @@ async function retryTask() {
       expectedVersion: retryVersion,
     })
     retryOpId = ''
+    feedback.success('任务已重新加入执行队列。', '已发起重试')
     await loadSnapshot()
     await catchUpEvents()
   } catch (e) {
-    actionError.value = message(e)
+    const msg = message(e)
+    actionError.value = msg
+    feedback.error(msg, '重试失败')
   } finally {
     actionBusy.value = false
   }
@@ -303,10 +331,13 @@ async function verifyDelivery() {
       operationId: crypto.randomUUID(),
       expectedVersion: detail.value.task.version,
     })
+    feedback.info('已发起远端仓库交付结果核实。', '正在核实')
     await loadSnapshot()
     await catchUpEvents()
   } catch (e) {
-    actionError.value = message(e)
+    const msg = message(e)
+    actionError.value = msg
+    feedback.error(msg, '核实失败')
   } finally {
     actionBusy.value = false
   }
@@ -326,10 +357,13 @@ async function submitContinue() {
     })
     showContinueModal.value = false
     continueText.value = ''
+    feedback.success('已基于当前成果发起新一轮迭代修改。', '需求已升级')
     await loadSnapshot()
     await catchUpEvents()
   } catch (e) {
-    actionError.value = message(e)
+    const msg = message(e)
+    actionError.value = msg
+    feedback.error(msg, '提交失败')
   } finally {
     actionBusy.value = false
   }
@@ -341,27 +375,31 @@ onUnmounted(() => unsubscribe?.())
 </script>
 
 <template>
-  <p v-if="loading && !detail" class="empty-state">正在加载任务详情…</p>
+  <div v-if="loading && !detail" class="card empty-state">
+    <span class="loader-ring" aria-hidden="true" />
+    <span>正在加载任务详情…</span>
+  </div>
 
-  <section v-else-if="error && !detail" class="card placeholder">
+  <section v-else-if="error && !detail" v-spotlight class="card placeholder spotlight">
+    <div class="empty-symbol">!</div>
     <h2>无法读取任务</h2>
     <p class="error-text">{{ error }}</p>
     <RouterLink to="/tasks" class="primary button-link">返回看板</RouterLink>
   </section>
 
   <template v-else-if="detail">
-    <div class="page-heading">
-      <div>
+    <section class="page-hero">
+      <div class="page-hero-copy">
         <div class="detail-breadcrumb small muted">
           <RouterLink to="/tasks">任务看板</RouterLink>
           <span>/</span>
-          <span class="mono">{{ detail.task.displayNumber }}</span>
+          <span class="mono hero-eyebrow-inline">{{ detail.task.displayNumber }}</span>
           <StatusBadge :tone="liveConnected ? 'success' : 'neutral'">
-            {{ liveConnected ? '实时' : '离线重连中' }}
+            {{ liveConnected ? '实时同步' : '离线重连中' }}
           </StatusBadge>
         </div>
         <div class="detail-title-row">
-          <h1>{{ detail.task.title }}</h1>
+          <h1 class="hero-title">{{ detail.task.title }}</h1>
           <StatusBadge
             v-if="detail.task.cancellationRequested"
             tone="warning"
@@ -372,13 +410,14 @@ onUnmounted(() => unsubscribe?.())
             {{ taskStatusMeta[detail.task.status].label }}
           </StatusBadge>
         </div>
-        <p class="small muted">
-          {{ detail.projectName }} ·
-          <RepositoryBadge :type="detail.repositoryType" /> ·
-          <span class="mono">{{ detail.task.sourceBranch.displayName }}</span>
-          · 需求 v{{ detail.task.requirementVersion }}
+        <p class="hero-subtitle detail-meta-line">
+          <span>{{ detail.projectName }}</span>
+          <RepositoryBadge :type="detail.repositoryType" />
+          <span class="branch-chip mono">{{ detail.task.sourceBranch.displayName }}</span>
+          <span class="mono small muted">需求 v{{ detail.task.requirementVersion }}</span>
         </p>
       </div>
+
       <div class="heading-actions">
         <button
           v-if="canCancel"
@@ -424,7 +463,7 @@ onUnmounted(() => unsubscribe?.())
           查看成果与交付
         </RouterLink>
       </div>
-    </div>
+    </section>
 
     <div v-if="actionError" class="alert error" role="alert">
       {{ actionError }}
@@ -448,20 +487,21 @@ onUnmounted(() => unsubscribe?.())
     </div>
 
     <div
-      v-else-if="
-        detail.task.status === 'Submitted' && detail.task.waitingReason
-      "
+      v-else-if="detail.task.status === 'Submitted' && detail.task.waitingReason"
       class="alert warning-banner"
     >
-      <strong>等待调度配置：</strong>{{ detail.task.waitingReason }}
-      <RouterLink to="/settings/agents" class="text-button"
-        >前往配置默认分配 Agent →</RouterLink
-      >
+      <div>
+        <strong>等待调度配置：</strong>{{ detail.task.waitingReason }}
+      </div>
+      <RouterLink to="/settings/agents" class="text-button">
+        前往配置默认分配 Agent →
+      </RouterLink>
     </div>
 
     <div
       v-else-if="detail.task.status === 'WaitingInput'"
-      class="card waiting-card"
+      v-spotlight
+      class="card spotlight waiting-card"
     >
       <h3>需要您的输入</h3>
       <p>{{ detail.task.waitingReason || 'Agent 等待进一步说明。' }}</p>
@@ -480,7 +520,7 @@ onUnmounted(() => unsubscribe?.())
     </div>
 
     <div class="detail-columns">
-      <section class="card detail-main">
+      <section v-spotlight class="card spotlight detail-main">
         <nav class="settings-tabs" aria-label="任务详情页签">
           <button
             type="button"
@@ -488,7 +528,8 @@ onUnmounted(() => unsubscribe?.())
             :class="{ active: activeTab === 'progress' }"
             @click="setTab('progress')"
           >
-            执行进展
+            <span class="tab-idx mono">01</span>
+            <span>执行进展</span>
           </button>
           <button
             type="button"
@@ -496,7 +537,8 @@ onUnmounted(() => unsubscribe?.())
             :class="{ active: activeTab === 'changes' }"
             @click="setTab('changes')"
           >
-            代码变更
+            <span class="tab-idx mono">02</span>
+            <span>代码变更</span>
           </button>
           <button
             type="button"
@@ -504,7 +546,8 @@ onUnmounted(() => unsubscribe?.())
             :class="{ active: activeTab === 'validation' }"
             @click="setTab('validation')"
           >
-            验证结果
+            <span class="tab-idx mono">03</span>
+            <span>验证结果</span>
           </button>
           <button
             type="button"
@@ -512,7 +555,9 @@ onUnmounted(() => unsubscribe?.())
             :class="{ active: activeTab === 'runs' }"
             @click="setTab('runs')"
           >
-            运行历史 <span class="count">{{ runs.length }}</span>
+            <span class="tab-idx mono">04</span>
+            <span>运行历史</span>
+            <span class="count mono">{{ runs.length }}</span>
           </button>
         </nav>
 
@@ -552,7 +597,7 @@ onUnmounted(() => unsubscribe?.())
             <div class="changes-header">
               <p class="small muted">
                 共 {{ changes.changes.length }} 个变更文件（<span class="diff-add">+{{ changes.addedLines }}</span> <span class="diff-del">-{{ changes.deletedLines }}</span>）
-                <span v-if="changes.baseRevision"> · 基准 <code class="mono">{{ changes.baseRevision }}</code></span>
+                <span v-if="changes.baseRevision"> · 基准 <code class="inline-code">{{ changes.baseRevision }}</code></span>
               </p>
               <RouterLink
                 v-if="changes.artifactId"
@@ -600,7 +645,7 @@ onUnmounted(() => unsubscribe?.())
                       <span v-if="file.isBinary" class="tag">二进制</span>
                       <span v-if="file.hasPropertyChanges" class="tag">SVN 属性</span>
                       <span v-if="file.truncated" class="tag">预览截断</span>
-                      <span v-if="!file.isBinary && !file.hasPropertyChanges && !file.truncated" class="small muted">
+                      <span v-if="!file.isBinary && !file.hasPropertyChanges && !file.truncated" class="small muted mono">
                         {{ formatBytes(file.afterSizeBytes) }}
                       </span>
                     </td>
@@ -617,13 +662,13 @@ onUnmounted(() => unsubscribe?.())
         <template v-else-if="activeTab === 'validation'">
           <div v-if="validation" class="validation-panel">
             <div class="section-title">
-              <div>
+              <div class="heading-actions">
                 <StatusBadge :tone="validationBadge.tone">{{ validationBadge.label }}</StatusBadge>
-                <span class="small muted" style="margin-left: 10px">
-                  对应需求 v{{ validation.requirementVersion }}
+                <span class="small muted mono">
+                  需求 v{{ validation.requirementVersion }}
                 </span>
               </div>
-              <span class="small muted" v-if="validation.status === 'Stale'">
+              <span v-if="validation.status === 'Stale'" class="small muted">
                 需求已升级，请等待新一轮验证
               </span>
             </div>
@@ -649,7 +694,7 @@ onUnmounted(() => unsubscribe?.())
                   <StatusBadge :tone="cmd.exitCode === 0 ? 'success' : 'danger'">
                     退出码 {{ cmd.exitCode }}
                   </StatusBadge>
-                  <span class="small muted">{{ formatDuration(cmd.durationMilliseconds) }}</span>
+                  <span class="small muted mono">{{ formatDuration(cmd.durationMilliseconds) }}</span>
                 </div>
                 <div class="mono validation-cmd-line">
                   {{ cmd.executable }} {{ cmd.arguments.join(' ') }}
@@ -667,14 +712,12 @@ onUnmounted(() => unsubscribe?.())
           <div v-else class="run-list">
             <article v-for="run in runs" :key="run.id" class="run-card">
               <div class="section-title">
-                <div>
+                <div class="heading-actions">
                   <strong>第 {{ run.attempt }} 次尝试</strong>
-                  <span class="badge neutral" style="margin-left: 8px">{{
+                  <span class="badge neutral">{{
                     run.role === 'Dispatcher' ? '分配 Agent' : '实施 Agent'
                   }}</span>
-                  <span class="badge neutral" style="margin-left: 6px"
-                    >需求 v{{ run.requirementVersion }}</span
-                  >
+                  <span class="badge neutral mono">v{{ run.requirementVersion }}</span>
                 </div>
                 <StatusBadge :tone="runStatusMeta[run.status].tone">
                   {{ runStatusMeta[run.status].label }}
@@ -687,13 +730,13 @@ onUnmounted(() => unsubscribe?.())
                 </div>
                 <div>
                   <dt>开始 / 结束</dt>
-                  <dd>
+                  <dd class="mono">
                     {{ date(run.startedAtUtc) }} / {{ date(run.finishedAtUtc) }}
                   </dd>
                 </div>
                 <div>
                   <dt>活跃耗时</dt>
-                  <dd>{{ formatDuration(run.activeElapsedMilliseconds) }}</dd>
+                  <dd class="mono">{{ formatDuration(run.activeElapsedMilliseconds) }}</dd>
                 </div>
                 <div v-if="run.baseRevision">
                   <dt>基准版本</dt>
@@ -725,7 +768,7 @@ onUnmounted(() => unsubscribe?.())
       </section>
 
       <aside class="detail-sidebar">
-        <section class="card">
+        <section v-spotlight class="card spotlight">
           <h2>需求与验收条件</h2>
           <p class="detail-description">{{ detail.task.description }}</p>
           <h3>验收条件</h3>
@@ -745,9 +788,10 @@ onUnmounted(() => unsubscribe?.())
                   :href="`/api/attachments/${att.id}/content`"
                   target="_blank"
                   rel="noopener"
-                  >{{ att.name }}</a
                 >
-                <span class="small muted">{{
+                  {{ att.name }}
+                </a>
+                <span class="small muted mono">{{
                   formatBytes(att.lengthBytes)
                 }}</span>
               </li>
@@ -755,7 +799,7 @@ onUnmounted(() => unsubscribe?.())
           </template>
         </section>
 
-        <section class="card">
+        <section v-spotlight class="card spotlight">
           <h2>执行信息</h2>
           <dl class="summary-list">
             <div>
@@ -768,7 +812,7 @@ onUnmounted(() => unsubscribe?.())
             </div>
             <div>
               <dt>更新时间</dt>
-              <dd>{{ date(detail.task.updatedAtUtc) }}</dd>
+              <dd class="mono">{{ date(detail.task.updatedAtUtc) }}</dd>
             </div>
           </dl>
           <template v-if="detail.inputs.length">
@@ -787,7 +831,7 @@ onUnmounted(() => unsubscribe?.())
           </template>
         </section>
 
-        <section class="card" v-if="detail.delivery">
+        <section v-if="detail.delivery" v-spotlight class="card spotlight">
           <div class="section-title">
             <h2>交付状态</h2>
             <StatusBadge :tone="deliveryStatusTone(detail.delivery.status)">
@@ -809,12 +853,12 @@ onUnmounted(() => unsubscribe?.())
             </div>
             <div v-if="detail.delivery.deliveredAtUtc">
               <dt>交付时间</dt>
-              <dd>{{ date(detail.delivery.deliveredAtUtc) }}</dd>
+              <dd class="mono">{{ date(detail.delivery.deliveredAtUtc) }}</dd>
             </div>
           </dl>
         </section>
 
-        <section class="card">
+        <section v-spotlight class="card spotlight">
           <div class="section-title">
             <h2>当前变更摘要</h2>
             <RouterLink
@@ -849,39 +893,38 @@ onUnmounted(() => unsubscribe?.())
       </aside>
     </div>
 
-    <div v-if="showContinueModal" class="modal-backdrop" @click.self="showContinueModal = false">
-      <div class="modal-card card">
-        <div class="section-title">
-          <h3>继续修改需求</h3>
-          <button type="button" class="secondary" @click="showContinueModal = false">关闭</button>
-        </div>
-        <p class="small muted">
-          提交后需求版本将升至 v{{ detail.task.requirementVersion + 1 }}，当前旧版成果将失效。
-        </p>
-        <label>
-          修改说明
-          <textarea
-            v-model="continueText"
-            rows="4"
-            maxlength="4000"
-            placeholder="输入需要继续完善的要求…"
-          />
-        </label>
-        <div class="composer-meta">
-          <span class="small muted">{{ continueText.trim().length }} / 4000</span>
-          <div class="heading-actions">
-            <button type="button" class="secondary" @click="showContinueModal = false">取消</button>
-            <button
-              type="button"
-              class="primary"
-              :disabled="actionBusy || !continueText.trim()"
-              @click="submitContinue"
-            >
-              确认继续修改
-            </button>
-          </div>
-        </div>
+    <UiModal
+      :open="showContinueModal"
+      title="继续修改需求"
+      :subtitle="`提交后需求版本将升至 v${(detail?.task.requirementVersion ?? 0) + 1}，当前旧版成果将失效。`"
+      size="md"
+      @close="showContinueModal = false"
+    >
+      <label style="margin-top: 0">
+        补充修改说明
+        <textarea
+          v-model="continueText"
+          rows="5"
+          maxlength="4000"
+          placeholder="输入需要继续完善的功能点或修补要求…"
+        />
+      </label>
+      <div class="composer-meta small muted">
+        <span class="mono">{{ continueText.trim().length }} / 4000</span>
       </div>
-    </div>
+      <template #footer>
+        <button type="button" class="secondary" @click="showContinueModal = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="primary"
+          :disabled="actionBusy || !continueText.trim()"
+          @click="submitContinue"
+        >
+          {{ actionBusy ? '提交中…' : '确认继续修改' }}
+        </button>
+      </template>
+    </UiModal>
   </template>
 </template>

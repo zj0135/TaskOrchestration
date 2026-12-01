@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import type { TaskInputDto, TaskInputKind } from '../api/contracts.generated'
 import { api, message } from '../api/client'
+import { useFeedback } from '../stores/feedback'
 
 const props = withDefaults(
   defineProps<{
@@ -26,6 +27,7 @@ const emit = defineEmits<{
   submitted: [input: TaskInputDto]
 }>()
 
+const feedback = useFeedback()
 const content = ref('')
 const busy = ref(false)
 const error = ref('')
@@ -61,10 +63,13 @@ async function submit() {
     previousSignature = ''
     content.value = ''
     statusMessage.value = '已保存，等待投递或调度处理'
+    feedback.success('补充内容已加入任务调度上下文。', '输入已提交')
     emit('submitted', result)
   } catch (e) {
-    error.value = message(e)
+    const msg = message(e)
+    error.value = msg
     statusMessage.value = ''
+    feedback.error(msg, '提交失败')
   } finally {
     busy.value = false
   }
@@ -91,12 +96,7 @@ async function submit() {
       </button>
     </div>
     <div class="composer-meta small muted">
-      <span>{{
-        kind === 'Answer'
-          ? '回答后将重新推动任务继续执行。'
-          : '补充内容会保存并按轮次加入任务执行上下文。'
-      }}</span>
-      <span>{{ content.length }} / {{ maxLength }}</span>
+      <span class="mono">{{ content.length }} / {{ maxLength }}</span>
     </div>
     <p v-if="statusMessage" class="success-text" role="status">
       {{ statusMessage }}

@@ -35,27 +35,39 @@ const tone = computed(() => {
 </script>
 
 <template>
-  <div class="tool-panel">
+  <div class="tool-panel" :class="{ expanded }">
     <button
       type="button"
       class="tool-panel-toggle"
       @click="expanded = !expanded"
     >
-      <span class="tool-chevron">{{ expanded ? '▾' : '▸' }}</span>
+      <span class="tool-chevron" aria-hidden="true">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+          <path
+            d="M4.5 2.5L8 6L4.5 9.5"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </span>
       <span class="tool-title">{{ title }}</span>
       <span v-if="kind" class="badge neutral">{{ kind }}</span>
       <StatusBadge v-if="status" :tone="tone">{{ status }}</StatusBadge>
     </button>
-    <div v-if="expanded" class="tool-panel-body">
-      <pre>{{ displayText }}</pre>
-      <button
-        v-if="truncated"
-        type="button"
-        class="text-button"
-        @click="showFull = !showFull"
-      >
-        {{ showFull ? '收起完整日志' : '加载完整日志' }}
-      </button>
-    </div>
+    <Transition name="collapse-kinetic">
+      <div v-if="expanded" class="tool-panel-body">
+        <pre>{{ displayText }}</pre>
+        <button
+          v-if="truncated"
+          type="button"
+          class="text-button"
+          @click="showFull = !showFull"
+        >
+          {{ showFull ? '收起完整日志' : '加载完整日志' }}
+        </button>
+      </div>
+    </Transition>
   </div>
 </template>

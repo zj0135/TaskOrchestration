@@ -1,9 +1,19 @@
 import { onBeforeUnmount, watch, type Ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import { useFeedback } from '../stores/feedback'
 
 export function guardDraft(dirty: Ref<boolean>) {
-  const confirm = () =>
-    !dirty.value || window.confirm('有未保存的修改，确定放弃吗？')
+  const feedback = useFeedback()
+  const confirm = async () => {
+    if (!dirty.value) return true
+    return feedback.confirm({
+      title: '放弃未保存的修改？',
+      message: '当前页面仍有尚未保存的草稿内容，继续操作将丢失这些更改。',
+      confirmText: '放弃修改',
+      cancelText: '继续编辑',
+      tone: 'warning',
+    })
+  }
   const unload = (event: BeforeUnloadEvent) => {
     if (dirty.value) {
       event.preventDefault()
@@ -15,6 +25,7 @@ export function guardDraft(dirty: Ref<boolean>) {
   onBeforeRouteLeave(confirm)
   return confirm
 }
+
 export function poll(action: () => Promise<void>, milliseconds = 4000) {
   let stopped = false
   let timer: ReturnType<typeof setTimeout>
@@ -31,6 +42,7 @@ export function poll(action: () => Promise<void>, milliseconds = 4000) {
     clearTimeout(timer)
   })
 }
+
 export function selectionEpoch<T>(selected: Ref<T>) {
   let epoch = 0
   watch(selected, () => epoch++, { flush: 'sync' })
@@ -40,6 +52,7 @@ export function selectionEpoch<T>(selected: Ref<T>) {
     return () => current === epoch
   }
 }
+
 export function parseObject(
   value: string,
   label: string,
@@ -54,5 +67,6 @@ export function parseObject(
     throw new Error(`${label}需要 JSON 对象，值必须是字符串。`)
   return parsed as Record<string, string>
 }
+
 export const date = (value?: string | null) =>
   value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未知'

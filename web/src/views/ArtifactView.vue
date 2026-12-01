@@ -1,45 +1,48 @@
 <template>
   <section class="page" v-if="detail">
-    <div class="breadcrumbs">
-      <RouterLink to="/tasks">任务中心</RouterLink>
+    <div class="detail-breadcrumb small muted">
+      <RouterLink to="/tasks">任务看板</RouterLink>
       <span>/</span>
-      <RouterLink :to="`/tasks/${detail.task.id}`">{{ detail.task.displayNumber }}</RouterLink>
+      <RouterLink :to="`/tasks/${detail.task.id}`" class="mono">
+        {{ detail.task.displayNumber }}
+      </RouterLink>
       <span>/</span>
       <span>成果与交付</span>
     </div>
 
-    <header class="page-head">
-      <div class="artifact-head-main">
+    <header class="page-hero">
+      <div class="page-hero-copy">
         <div class="task-head-meta">
-          <span class="mono task-key">{{ detail.task.displayNumber }}</span>
-          <span class="badge" :class="taskStatusMeta[detail.task.status].tone">
+          <span class="mono hero-eyebrow-inline">{{ detail.task.displayNumber }}</span>
+          <StatusBadge :tone="taskStatusMeta[detail.task.status].tone">
             {{ taskStatusMeta[detail.task.status].label }}
-          </span>
-          <span
+          </StatusBadge>
+          <StatusBadge
             v-if="detail.task.deliveryStatus !== 'None' && detail.task.deliveryStatus !== 'Pending'"
-            class="badge"
-            :class="deliveryTone(detail.task.deliveryStatus)"
+            :tone="deliveryTone(detail.task.deliveryStatus)"
           >
             {{ deliveryStatusLabel(detail.task.deliveryStatus) }}
-          </span>
-          <span class="muted">需求 v{{ currentRequirementVersion }}</span>
-          <span class="badge neutral">{{ detail.repositoryType === 'Svn' ? 'SVN' : 'Git' }}</span>
-          <span class="muted" :title="connected ? '实时同步已连接' : '实时同步重连中'">
+          </StatusBadge>
+          <span class="mono small muted">需求 v{{ currentRequirementVersion }}</span>
+          <RepositoryBadge :type="detail.repositoryType" />
+          <StatusBadge :tone="connected ? 'success' : 'neutral'">
             {{ connected ? '实时同步' : '重连中' }}
-          </span>
+          </StatusBadge>
         </div>
-        <h1>{{ detail.task.title }}</h1>
+        <h1 class="hero-title">{{ detail.task.title }}</h1>
       </div>
 
       <div class="heading-actions">
-        <label class="artifact-version-picker" v-if="changeSetArtifacts.length > 0">
-          <span class="muted">成果版本</span>
-          <select :value="artifactId" @change="switchArtifact">
-            <option v-for="item in changeSetArtifacts" :key="item.id" :value="item.id">
-              需求 v{{ item.requirementVersion }} · {{ formatTime(item.createdAtUtc) }}
-            </option>
-          </select>
-        </label>
+        <div v-if="changeSetArtifacts.length > 0" class="artifact-version-picker">
+          <span class="muted small">成果版本</span>
+          <UiSelect
+            :model-value="artifactId"
+            :options="artifactSelectOptions"
+            aria-label="选择成果版本"
+            compact
+            @update:model-value="switchArtifact"
+          />
+        </div>
 
         <RouterLink class="button-link secondary" :to="`/tasks/${detail.task.id}`">
           返回任务详情
@@ -94,22 +97,22 @@
       <strong>上次交付失败：</strong>{{ detail.delivery.errorMessage }}
     </div>
 
-    <section class="artifact-summary-strip card">
+    <section v-spotlight class="artifact-summary-strip card spotlight">
       <div class="summary-stat">
         <span class="summary-label">基准版本</span>
         <strong class="mono">{{ changes?.baseRevision || activeArtifact?.revision || '未知' }}</strong>
       </div>
       <div class="summary-stat">
         <span class="summary-label">改动统计</span>
-        <strong>
-          {{ changes?.changes.length ?? 0 }} 个文件
+        <strong class="mono">
+          {{ changes?.changes.length ?? 0 }} 个文件 ·
           <span class="diff-add">+{{ changes?.addedLines ?? 0 }}</span>
           <span class="diff-del">-{{ changes?.deletedLines ?? 0 }}</span>
         </strong>
       </div>
       <div class="summary-stat">
         <span class="summary-label">验证门禁</span>
-        <span class="badge" :class="validationTone">{{ validationLabel }}</span>
+        <StatusBadge :tone="validationTone">{{ validationLabel }}</StatusBadge>
       </div>
       <div class="summary-stat">
         <span class="summary-label">交付目标</span>
@@ -127,10 +130,9 @@
     </section>
 
     <div class="artifact-columns">
-      <!-- Left: changed file list -->
-      <aside class="card artifact-files-panel">
+      <aside v-spotlight class="card spotlight artifact-files-panel">
         <div class="section-title">
-          <h2>改动文件 <span class="count">{{ filteredFiles.length }}</span></h2>
+          <h2>改动文件 <span class="count mono">{{ filteredFiles.length }}</span></h2>
         </div>
 
         <input
@@ -140,8 +142,8 @@
           placeholder="过滤文件路径…"
         />
 
-        <div v-if="loadingChanges" class="empty">正在加载变更清单…</div>
-        <div v-else-if="!filteredFiles.length" class="empty">
+        <div v-if="loadingChanges" class="empty-state">正在加载变更清单…</div>
+        <div v-else-if="!filteredFiles.length" class="empty-state">
           {{ changes?.changes.length ? '无匹配过滤条件的文件。' : '当前成果没有检测到文件改动。' }}
         </div>
 
@@ -154,10 +156,10 @@
           >
             <button type="button" class="artifact-file-button" @click="selectFile(file.id)">
               <div class="artifact-file-top">
-                <span class="badge" :class="changeKindMeta[file.kind].tone">
+                <StatusBadge :tone="changeKindMeta[file.kind].tone">
                   {{ changeKindMeta[file.kind].label }}
-                </span>
-                <span class="artifact-file-counts">
+                </StatusBadge>
+                <span class="artifact-file-counts mono">
                   <span v-if="file.addedLines > 0" class="diff-add">+{{ file.addedLines }}</span>
                   <span v-if="file.deletedLines > 0" class="diff-del">-{{ file.deletedLines }}</span>
                 </span>
@@ -176,20 +178,19 @@
         </ul>
       </aside>
 
-      <!-- Center: diff viewer -->
-      <section class="card artifact-diff-panel">
+      <section v-spotlight class="card spotlight artifact-diff-panel">
         <template v-if="selectedFile">
           <div class="diff-toolbar">
             <div class="diff-file-header">
               <div class="diff-file-title">
-                <span class="badge" :class="changeKindMeta[selectedFile.kind].tone">
+                <StatusBadge :tone="changeKindMeta[selectedFile.kind].tone">
                   {{ changeKindMeta[selectedFile.kind].label }}
-                </span>
+                </StatusBadge>
                 <h2 class="mono diff-path">{{ selectedFile.path }}</h2>
               </div>
-              <p class="muted diff-size-meta">
+              <p class="muted diff-size-meta mono">
                 <span v-if="selectedFile.previousPath">原路径：{{ selectedFile.previousPath }} · </span>
-                大小：{{ formatBytes(selectedFile.beforeSizeBytes) }} → {{ formatBytes(selectedFile.afterSizeBytes) }}
+                {{ formatBytes(selectedFile.beforeSizeBytes) }} → {{ formatBytes(selectedFile.afterSizeBytes) }}
               </p>
             </div>
 
@@ -229,7 +230,7 @@
             </div>
           </div>
 
-          <div v-if="loadingDiff" class="empty">正在加载文件 Diff…</div>
+          <div v-if="loadingDiff" class="empty-state">正在加载文件 Diff…</div>
           <template v-else-if="diff">
             <div v-if="diff.truncated" class="banner warn">
               文件超出网页端预览上限，下方仅展示截断后的文本预览；完整未截断文件已保存在成果包中，可通过“下载完整文件”或“下载完整成果包”获取。
@@ -307,14 +308,13 @@
             </div>
           </template>
         </template>
-        <div v-else class="empty">
+        <div v-else class="empty-state">
           请从左侧选择一个改动文件以查看 Diff 对比与原文件下载。
         </div>
       </section>
 
-      <!-- Right: summary, validation, and delivery -->
       <aside class="artifact-side-panel">
-        <div class="card">
+        <div v-spotlight class="card spotlight">
           <h3>完成摘要</h3>
           <p class="detail-description" v-if="changes?.summary">{{ changes.summary }}</p>
           <p class="muted" v-else>本次交付候选暂无补充文字摘要。</p>
@@ -322,11 +322,11 @@
           <dl class="detail-meta-grid">
             <div>
               <dt>成果版本</dt>
-              <dd>需求 v{{ currentRequirementVersion }}</dd>
+              <dd class="mono">v{{ currentRequirementVersion }}</dd>
             </div>
             <div>
               <dt>创建时间</dt>
-              <dd>{{ activeArtifact ? formatTime(activeArtifact.createdAtUtc) : '—' }}</dd>
+              <dd class="mono">{{ activeArtifact ? formatTime(activeArtifact.createdAtUtc) : '—' }}</dd>
             </div>
             <div>
               <dt>目标项目</dt>
@@ -351,13 +351,13 @@
           </template>
         </div>
 
-        <div class="card">
+        <div v-spotlight class="card spotlight">
           <div class="section-title">
             <h3>自动化验证</h3>
-            <span class="badge" :class="validationTone">{{ validationLabel }}</span>
+            <StatusBadge :tone="validationTone">{{ validationLabel }}</StatusBadge>
           </div>
 
-          <div v-if="loadingValidation" class="empty">正在加载验证报告…</div>
+          <div v-if="loadingValidation" class="empty-state">正在加载验证报告…</div>
           <template v-else-if="validation">
             <p v-if="validation.message" class="muted">{{ validation.message }}</p>
 
@@ -378,10 +378,10 @@
                 class="validation-cmd-card"
               >
                 <div class="validation-cmd-head">
-                  <span class="badge" :class="cmd.exitCode === 0 ? 'success' : 'danger'">
+                  <StatusBadge :tone="cmd.exitCode === 0 ? 'success' : 'danger'">
                     退出码 {{ cmd.exitCode }}
-                  </span>
-                  <span class="muted">{{ formatDuration(cmd.durationMilliseconds) }}</span>
+                  </StatusBadge>
+                  <span class="muted mono">{{ formatDuration(cmd.durationMilliseconds) }}</span>
                 </div>
                 <div class="mono validation-cmd-line">
                   {{ cmd.executable }} {{ cmd.arguments.join(' ') }}
@@ -393,12 +393,12 @@
           </template>
         </div>
 
-        <div class="card">
+        <div v-spotlight class="card spotlight">
           <div class="section-title">
             <h3>交付与远端状态</h3>
-            <span class="badge" :class="deliveryTone(detail.task.deliveryStatus)">
+            <StatusBadge :tone="deliveryTone(detail.task.deliveryStatus)">
               {{ deliveryStatusLabel(detail.task.deliveryStatus) }}
-            </span>
+            </StatusBadge>
           </div>
 
           <dl class="detail-meta-grid" v-if="detail.delivery">
@@ -420,14 +420,14 @@
             </div>
             <div v-if="detail.delivery.deliveredAtUtc">
               <dt>交付时间</dt>
-              <dd>{{ formatTime(detail.delivery.deliveredAtUtc) }}</dd>
+              <dd class="mono">{{ formatTime(detail.delivery.deliveredAtUtc) }}</dd>
             </div>
             <div v-if="detail.delivery.commitMessage">
               <dt>提交说明</dt>
               <dd>{{ detail.delivery.commitMessage }}</dd>
             </div>
           </dl>
-          <p v-else class="muted">尚未发起交付。请确认改动无误后点击下方按钮交付到远端仓库。</p>
+          <p v-else class="muted">尚未发起交付</p>
 
           <div v-if="needsManualConfirmation && canShowDeliverButton" class="confirm-box">
             <label class="checkbox-row">
@@ -460,46 +460,47 @@
       </aside>
     </div>
 
-    <!-- Continue Modification Dialog -->
-    <div v-if="showContinueModal" class="modal-backdrop" @click.self="showContinueModal = false">
-      <div class="modal-card card">
-        <div class="section-title">
-          <h3>继续修改需求</h3>
-          <button type="button" class="secondary" @click="showContinueModal = false">关闭</button>
-        </div>
-        <p class="muted">
-          提交后将升级任务需求至 v{{ detail.task.requirementVersion + 1 }}，旧版成果（v{{ currentRequirementVersion }}）将标记为过期且不可再交付。
-        </p>
-        <label>
-          补充修改说明
-          <textarea
-            v-model="continueInstructions"
-            rows="5"
-            maxlength="4000"
-            placeholder="请描述需要继续调整的功能点、边界情况或修补要求…"
-          />
-        </label>
-        <div class="composer-meta">
-          <span class="muted">{{ continueInstructions.trim().length }} / 4000</span>
-          <div class="heading-actions">
-            <button type="button" class="secondary" @click="showContinueModal = false">取消</button>
-            <button
-              type="button"
-              class="primary"
-              :disabled="submittingContinue || !continueInstructions.trim()"
-              @click="submitContinue"
-            >
-              {{ submittingContinue ? '提交中…' : '确认继续修改' }}
-            </button>
-          </div>
-        </div>
+    <UiModal
+      :open="showContinueModal"
+      title="继续修改需求"
+      :subtitle="`提交后将升级任务需求至 v${(detail?.task.requirementVersion ?? 0) + 1}，旧版成果（v${currentRequirementVersion}）将标记为过期且不可再交付。`"
+      size="md"
+      @close="showContinueModal = false"
+    >
+      <label style="margin-top: 0">
+        补充修改说明
+        <textarea
+          v-model="continueInstructions"
+          rows="5"
+          maxlength="4000"
+          placeholder="请描述需要继续调整的功能点、边界情况或修补要求…"
+        />
+      </label>
+      <div class="composer-meta small muted">
+        <span class="mono">{{ continueInstructions.trim().length }} / 4000</span>
       </div>
-    </div>
+      <template #footer>
+        <button type="button" class="secondary" @click="showContinueModal = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="primary"
+          :disabled="submittingContinue || !continueInstructions.trim()"
+          @click="submitContinue"
+        >
+          {{ submittingContinue ? '提交中…' : '确认继续修改' }}
+        </button>
+      </template>
+    </UiModal>
   </section>
 
   <section class="page" v-else>
     <div v-if="errorMessage" class="banner error">{{ errorMessage }}</div>
-    <div v-else class="card empty">正在加载任务成果…</div>
+    <div v-else class="card empty-state">
+      <span class="loader-ring" aria-hidden="true" />
+      <span>正在加载任务成果…</span>
+    </div>
   </section>
 </template>
 
@@ -523,9 +524,15 @@ import {
   taskStatusMeta,
   type BadgeTone,
 } from '../composables/tasks'
+import { useFeedback } from '../stores/feedback'
+import RepositoryBadge from '../components/RepositoryBadge.vue'
+import StatusBadge from '../components/StatusBadge.vue'
+import UiModal from '../components/UiModal.vue'
+import UiSelect, { type SelectOption } from '../components/UiSelect.vue'
 
 const route = useRoute()
 const router = useRouter()
+const feedback = useFeedback()
 
 const taskId = computed(() => (route.params.id ? String(route.params.id) : ''))
 const artifactId = computed(() =>
@@ -570,6 +577,14 @@ const changeSetArtifacts = computed(() =>
   artifacts.value
     .filter((item) => item.kind === 'ChangeSet')
     .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc)),
+)
+
+const artifactSelectOptions = computed<SelectOption[]>(() =>
+  changeSetArtifacts.value.map((item) => ({
+    value: item.id,
+    label: `需求 v${item.requirementVersion}`,
+    meta: formatTime(item.createdAtUtc),
+  })),
 )
 
 const activeArtifact = computed(
@@ -893,8 +908,7 @@ function selectFile(fileId: string) {
   void loadDiff(fileId)
 }
 
-function switchArtifact(event: Event) {
-  const target = (event.target as HTMLSelectElement).value
+function switchArtifact(target: string) {
   if (target && target !== artifactId.value) {
     void router.push(`/tasks/${taskId.value}/artifacts/${target}`)
   }
@@ -902,6 +916,16 @@ function switchArtifact(event: Event) {
 
 async function deliverTask() {
   if (!detail.value || !canSubmitDelivery.value) return
+  const ok = await feedback.confirm({
+    title: `确认${deliverButtonLabel.value}？`,
+    message: '即将把当前成果提交至远端代码仓库，请确认 Diff 变更与目标分支无误。',
+    detail: deliveryTargetText.value,
+    confirmText: deliverButtonLabel.value,
+    cancelText: '再核对一下',
+    tone: 'primary',
+  })
+  if (!ok) return
+
   delivering.value = true
   errorMessage.value = ''
   successMessage.value = ''
@@ -914,9 +938,12 @@ async function deliverTask() {
       confirmUnverifiedCriteria: confirmUnverified.value,
     })
     successMessage.value = '交付请求已提交，系统正在执行远端交付…'
+    feedback.success('系统正在执行远端仓库交付…', '交付请求已提交')
     await loadOverview()
   } catch (error) {
-    errorMessage.value = message(error)
+    const msg = message(error)
+    errorMessage.value = msg
+    feedback.error(msg, '交付失败')
   } finally {
     delivering.value = false
   }
@@ -933,9 +960,12 @@ async function verifyDelivery() {
       expectedVersion: detail.value.task.version,
     })
     successMessage.value = '已发起远端交付状态核实…'
+    feedback.info('正在核查远端提交记录…', '交付核实中')
     await loadOverview()
   } catch (error) {
-    errorMessage.value = message(error)
+    const msg = message(error)
+    errorMessage.value = msg
+    feedback.error(msg, '核实失败')
   } finally {
     verifying.value = false
   }
@@ -955,9 +985,12 @@ async function submitContinue() {
     })
     showContinueModal.value = false
     continueInstructions.value = ''
+    feedback.success('需求已升级，正在跳转至任务详情。', '已提交继续修改')
     await router.push(`/tasks/${taskId.value}`)
   } catch (error) {
-    errorMessage.value = message(error)
+    const msg = message(error)
+    errorMessage.value = msg
+    feedback.error(msg, '提交失败')
   } finally {
     submittingContinue.value = false
   }

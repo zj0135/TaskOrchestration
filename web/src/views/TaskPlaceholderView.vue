@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+
 const route = useRoute()
 const title = computed(() =>
   route.name === 'tasks'
@@ -14,17 +15,16 @@ const title = computed(() =>
           : '页面不存在',
 )
 </script>
+
 <template>
-  <div class="page-heading">
-    <div>
-      <h1>{{ title }}</h1>
-      <p>从项目配置开始，准备团队的自主任务工作空间。</p>
+  <section class="page-hero">
+    <div class="page-hero-copy">
+      <h1 class="hero-title">{{ title }}</h1>
     </div>
-  </div>
-  <section class="card placeholder">
-    <div class="empty-symbol">▦</div>
+  </section>
+  <section v-spotlight class="card spotlight placeholder">
+    <div class="empty-symbol">◈</div>
     <h2>页面不存在</h2>
-    <p class="muted">请检查访问地址是否正确，或点击下方按钮返回任务看板。</p>
     <RouterLink class="primary button-link" to="/tasks">返回任务看板</RouterLink>
   </section>
 </template>

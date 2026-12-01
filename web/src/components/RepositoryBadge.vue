@@ -3,7 +3,7 @@ import type { RepositoryType } from '../api/contracts.generated'
 defineProps<{ type: RepositoryType }>()
 </script>
 <template>
-  <span class="badge" :class="type === 'Git' ? 'git' : 'info'">{{
-    type === 'Git' ? 'Git' : 'SVN'
-  }}</span>
+  <span class="badge repo-badge" :class="type === 'Git' ? 'git' : 'info'">
+    {{ type === 'Git' ? 'GIT' : 'SVN' }}
+  </span>
 </template>

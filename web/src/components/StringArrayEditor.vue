@@ -16,11 +16,12 @@ function update(values: string[], index: number, event: Event) {
       <input
         :value="value"
         :aria-label="`${label} ${index + 1}`"
+        class="mono"
         @input="update(modelValue, index, $event)"
       />
       <button
         type="button"
-        class="icon-button"
+        class="icon-button danger-hover"
         :aria-label="`删除${label} ${index + 1}`"
         @click="
           emit(

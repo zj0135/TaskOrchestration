@@ -13,9 +13,12 @@ import type {
 import { api, message, uploadAttachment } from '../api/client'
 import { guardDraft, selectionEpoch } from '../composables/forms'
 import { formatBytes } from '../composables/tasks'
+import { useFeedback } from '../stores/feedback'
 import RepositoryBadge from '../components/RepositoryBadge.vue'
+import UiSelect, { type SelectOption } from '../components/UiSelect.vue'
 
 const router = useRouter()
+const feedback = useFeedback()
 
 const projects = ref<ProjectDto[]>([])
 const limits = ref<TaskValidationLimitsDto>({
@@ -65,6 +68,34 @@ const selectedBranch = computed<BranchReference | null>(
   () =>
     branchList.value?.branches.find((b) => b.key === branchKey.value) ?? null,
 )
+
+const projectOptions = computed<SelectOption[]>(() =>
+  projects.value.map((p) => ({
+    value: p.id,
+    label: p.name,
+    meta: p.defaultBranch,
+    badge: p.repositoryType === 'Git' ? 'GIT' : 'SVN',
+    tone: p.repositoryType === 'Git' ? 'warning' : 'info',
+  })),
+)
+
+const branchOptions = computed<SelectOption[]>(() =>
+  (branchList.value?.branches ?? []).map((b) => ({
+    value: b.key,
+    label: b.displayName,
+    meta: b.displayName !== b.key ? b.key : b.location,
+  })),
+)
+
+const readinessPercent = computed(() => {
+  let score = 0
+  if (selectedProject.value) score += 20
+  if (selectedBranch.value) score += 20
+  if (title.value.trim()) score += 20
+  if (description.value.trim()) score += 20
+  if (acceptanceCriteria.value.trim()) score += 20
+  return score
+})
 
 const epoch = selectionEpoch(projectId)
 let branchRequestSeq = 0
@@ -121,11 +152,16 @@ async function loadBranches(project: ProjectDto, forceRefresh = false) {
     } else {
       branchKey.value = ''
     }
+    if (forceRefresh) {
+      feedback.success(`已同步 ${data.branches.length} 个可用分支。`, '分支列表已更新')
+    }
   } catch (e) {
     if (isCurrent()) {
-      branchError.value = message(e)
+      const msg = message(e)
+      branchError.value = msg
       branchList.value = null
       branchKey.value = ''
+      if (forceRefresh) feedback.error(msg, '刷新分支失败')
     }
   } finally {
     if (isCurrent()) branchLoading.value = false
@@ -164,8 +200,11 @@ async function handleFiles(files: FileList | null) {
       const dto = await uploadAttachment(file)
       attachments.value.push(dto)
     }
+    feedback.success(`已成功上传 ${files.length} 个附件。`, '附件上传完成')
   } catch (e) {
-    uploadError.value = message(e)
+    const msg = message(e)
+    uploadError.value = msg
+    feedback.error(msg, '附件上传失败')
   } finally {
     uploading.value = false
   }
@@ -221,103 +260,102 @@ async function submit() {
     })
     lastSubmitSignature = ''
     submitted.value = true
+    feedback.success(`任务 ${created.displayNumber} 已进入自动编排队列。`, '任务已发布')
     await router.push(`/tasks/${created.id}`)
   } catch (e) {
-    submitError.value = message(e)
+    const msg = message(e)
+    submitError.value = msg
+    feedback.error(msg, '发布失败')
   } finally {
     submitting.value = false
   }
 }
 
-function cancel() {
-  if (confirmLeave()) void router.push('/tasks')
+async function cancel() {
+  if (await confirmLeave()) void router.push('/tasks')
 }
 </script>
 
 <template>
-  <div class="page-heading">
-    <div>
-      <h1>发布任务</h1>
-      <p>选择项目和分支，填写需求、验收条件并上传参考附件。</p>
+  <section class="page-hero">
+    <div class="page-hero-copy">
+      <h1 class="hero-title">发布任务</h1>
     </div>
-    <RouterLink to="/tasks" class="secondary button-link"
-      >← 返回看板</RouterLink
-    >
-  </div>
+    <div class="heading-actions">
+      <RouterLink to="/tasks" class="secondary button-link">← 返回看板</RouterLink>
+    </div>
+  </section>
 
   <div v-if="loadError" class="alert error" role="alert">{{ loadError }}</div>
-  <p v-if="loadingProjects" class="empty-state">正在加载项目列表…</p>
+  <div v-if="loadingProjects" class="card empty-state">
+    <span class="loader-ring" aria-hidden="true" />
+    <span>正在加载项目配置…</span>
+  </div>
 
-  <section v-else-if="!projects.length" class="card placeholder">
+  <section v-else-if="!projects.length" v-spotlight class="card placeholder spotlight">
     <div class="empty-symbol">⚙</div>
     <h2>还没有可用项目</h2>
     <p class="muted">请先在系统配置中至少添加一个 Git 或 SVN 项目。</p>
-    <RouterLink class="primary button-link" to="/settings/projects"
-      >去配置项目</RouterLink
-    >
+    <RouterLink class="primary button-link" to="/settings/projects">
+      去配置项目
+    </RouterLink>
   </section>
 
   <div v-else class="publish-columns">
-    <form class="card" @submit.prevent="submit">
+    <form v-spotlight class="card spotlight publish-form-card" @submit.prevent="submit">
       <fieldset :disabled="submitting">
         <div v-if="submitError" class="alert error" role="alert">
           {{ submitError }}
         </div>
 
+        <div class="studio-section-head">
+          <h2>01 仓库与分支绑定</h2>
+        </div>
+
         <div class="form-grid">
-          <label
-            >所属项目 <span class="required">*</span>
-            <select v-model="projectId" required aria-label="所属项目">
-              <option v-for="p in projects" :key="p.id" :value="p.id">
-                {{ p.name }} ({{ p.repositoryType }})
-              </option>
-            </select>
-          </label>
-          <div>
-            <label
-              >目标分支 <span class="required">*</span>
-              <div class="branch-picker-row">
-                <select
+          <div class="field-group">
+            <label>所属项目 <span class="required">*</span></label>
+            <UiSelect
+              v-model="projectId"
+              :options="projectOptions"
+              placeholder="选择项目"
+              aria-label="所属项目"
+            />
+          </div>
+
+          <div class="field-group">
+            <label>目标分支 <span class="required">*</span></label>
+            <div class="branch-picker-row">
+              <div class="branch-select-flex">
+                <UiSelect
                   v-model="branchKey"
+                  :options="branchOptions"
                   :disabled="branchLoading || !branchList?.branches.length"
-                  required
+                  :placeholder="
+                    branchLoading
+                      ? '正在加载分支…'
+                      : branchList?.branches.length
+                        ? '请选择分支'
+                        : '无可用分支'
+                  "
                   aria-label="目标分支"
-                >
-                  <option value="" disabled>
-                    {{
-                      branchLoading
-                        ? '正在加载分支…'
-                        : branchList?.branches.length
-                          ? '请选择分支'
-                          : '无可用分支'
-                    }}
-                  </option>
-                  <option
-                    v-for="b in branchList?.branches ?? []"
-                    :key="b.key"
-                    :value="b.key"
-                  >
-                    {{ b.displayName
-                    }}{{ b.displayName !== b.key ? ` (${b.key})` : '' }}
-                  </option>
-                </select>
-                <button
-                  type="button"
-                  class="secondary"
-                  :disabled="branchLoading || !selectedProject"
-                  @click="selectedProject && loadBranches(selectedProject, true)"
-                >
-                  {{ branchLoading ? '刷新中…' : '刷新分支' }}
-                </button>
+                  searchable
+                />
               </div>
-            </label>
+              <button
+                type="button"
+                class="secondary"
+                :disabled="branchLoading || !selectedProject"
+                @click="selectedProject && loadBranches(selectedProject, true)"
+              >
+                {{ branchLoading ? '刷新中…' : '刷新分支' }}
+              </button>
+            </div>
             <p v-if="branchError" class="error-text" role="alert">
               {{ branchError }}
             </p>
             <p
-              v-else-if="
-                !branchLoading && branchList && !branchList.branches.length
-              "
+              v-else-if="!branchLoading && branchList && !branchList.branches.length"
               class="error-text"
             >
               该仓库没有可选分支，请检查项目仓库配置后重试。
@@ -325,46 +363,55 @@ function cancel() {
           </div>
         </div>
 
-        <label
-          >任务标题 <span class="required">*</span>
+        <div class="studio-section-head">
+          <h2>02 任务定义与规范</h2>
+        </div>
+
+        <label>
+          任务标题 <span class="required">*</span>
           <input
             v-model="title"
             required
             :maxlength="limits.titleMaxLength"
             placeholder="简明描述要完成的研发任务"
           />
+          <span class="char-count small muted mono">
+            {{ title.length }} / {{ limits.titleMaxLength }}
+          </span>
         </label>
 
-        <label
-          >需求描述 <span class="required">*</span>
+        <label>
+          需求描述 <span class="required">*</span>
           <textarea
             v-model="description"
             required
             :maxlength="limits.descriptionMaxLength"
-            rows="5"
-            placeholder="说明背景、预期改动范围和约束条件"
+            rows="6"
+            placeholder="说明背景、预期改动范围、架构约束及边界条件"
           />
-          <span class="char-count small muted"
-            >{{ description.length }} / {{ limits.descriptionMaxLength }}</span
-          >
+          <span class="char-count small muted mono">
+            {{ description.length }} / {{ limits.descriptionMaxLength }}
+          </span>
         </label>
 
-        <label
-          >验收条件 <span class="required">*</span>
+        <label>
+          验收条件 <span class="required">*</span>
           <textarea
             v-model="acceptanceCriteria"
             required
             :maxlength="limits.acceptanceCriteriaMaxLength"
             rows="4"
-            placeholder="列出清晰的验收标准与测试要求"
+            placeholder="列出清晰的验收标准与测试要求（每行一条，将在详情页转化为可追踪清单）"
           />
-          <span class="char-count small muted"
-            >{{ acceptanceCriteria.length }} /
-            {{ limits.acceptanceCriteriaMaxLength }}</span
-          >
+          <span class="char-count small muted mono">
+            {{ acceptanceCriteria.length }} / {{ limits.acceptanceCriteriaMaxLength }}
+          </span>
         </label>
 
-        <label>附件上传</label>
+        <div class="studio-section-head">
+          <h2>03 参考附件</h2>
+        </div>
+
         <div
           class="upload-zone"
           :class="{ dragging }"
@@ -379,24 +426,27 @@ function cancel() {
             class="sr-only"
             @change="onFileChange"
           />
+          <div class="upload-icon" aria-hidden="true">⇪</div>
           <label for="task-attachments" class="upload-trigger">
             {{
               uploading
                 ? '正在上传附件…'
-                : '拖入需求文件或截图，或点击选择文件上传'
+                : '拖入需求文档、设计稿或截图，或点击选择文件上传'
             }}
           </label>
-          <span class="small muted"
-            >单个文件不超过 {{ formatBytes(limits.attachmentMaxBytes) }}</span
-          >
+          <span class="small muted">
+            单文件不超过 {{ formatBytes(limits.attachmentMaxBytes) }}
+          </span>
         </div>
+
         <p v-if="uploadError" class="error-text" role="alert">
           {{ uploadError }}
         </p>
-        <ul v-if="attachments.length" class="attachment-list">
+
+        <TransitionGroup v-if="attachments.length" name="list-kinetic" tag="ul" class="attachment-list">
           <li v-for="att in attachments" :key="att.id">
-            <span>{{ att.name }}</span>
-            <span class="small muted">{{ formatBytes(att.lengthBytes) }}</span>
+            <span class="mono">{{ att.name }}</span>
+            <span class="small muted mono">{{ formatBytes(att.lengthBytes) }}</span>
             <button
               type="button"
               class="text-button danger-text"
@@ -405,12 +455,10 @@ function cancel() {
               移除
             </button>
           </li>
-        </ul>
+        </TransitionGroup>
 
         <div class="save-bar">
-          <span class="muted small">{{
-            branchLoading ? '等待分支信息就绪…' : '提交后将进入待分配队列'
-          }}</span>
+          <span v-if="branchLoading" class="muted small">等待分支信息就绪…</span>
           <button type="button" class="secondary" @click="cancel">取消</button>
           <button
             type="submit"
@@ -431,8 +479,16 @@ function cancel() {
       </fieldset>
     </form>
 
-    <aside v-if="selectedProject" class="card summary-panel">
-      <h2>项目摘要</h2>
+    <aside v-if="selectedProject" v-spotlight class="card spotlight summary-panel sticky-panel">
+      <div class="section-title">
+        <h2>任务蓝图预览</h2>
+        <span class="count">就绪度 {{ readinessPercent }}%</span>
+      </div>
+
+      <div class="readiness-track" aria-hidden="true">
+        <div class="readiness-fill" :style="{ width: `${readinessPercent}%` }" />
+      </div>
+
       <dl class="summary-list">
         <div>
           <dt>项目名称</dt>
@@ -445,7 +501,7 @@ function cancel() {
         <div>
           <dt>当前分支</dt>
           <dd>
-            <code v-if="selectedBranch">{{ selectedBranch.key }}</code>
+            <code v-if="selectedBranch" class="inline-code">{{ selectedBranch.key }}</code>
             <span v-else class="muted">{{
               branchLoading ? '加载中…' : '未选择'
             }}</span>
@@ -453,22 +509,29 @@ function cancel() {
         </div>
         <div>
           <dt>项目说明</dt>
-          <dd>{{ selectedProject.description || '未填写描述' }}</dd>
+          <dd>{{ selectedProject.description || '—' }}</dd>
         </div>
         <div>
-          <dt>验证方式</dt>
+          <dt>验证门禁</dt>
           <dd>
             {{
               selectedProject.validationCommands.length
-                ? `已配置 ${selectedProject.validationCommands.length} 条验证命令`
-                : '未配置自动验证命令'
+                ? `${selectedProject.validationCommands.length} 条验证命令`
+                : '未配置'
+            }}
+          </dd>
+        </div>
+        <div>
+          <dt>交付模式</dt>
+          <dd>
+            {{
+              selectedProject.deliverySettings.mode === 'Automatic'
+                ? '验证通过后自动交付'
+                : '人工确认交付'
             }}
           </dd>
         </div>
       </dl>
-      <div class="alert info-box">
-        提交后，系统将由默认分配 Agent 分析需求并自动分配合适的实施 Agent。
-      </div>
     </aside>
   </div>
 </template>

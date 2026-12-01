@@ -7,5 +7,8 @@ withDefaults(
 )
 </script>
 <template>
-  <span class="badge" :class="tone"><slot /></span>
+  <span class="badge" :class="tone">
+    <span class="badge-dot" aria-hidden="true" />
+    <slot />
+  </span>
 </template>
