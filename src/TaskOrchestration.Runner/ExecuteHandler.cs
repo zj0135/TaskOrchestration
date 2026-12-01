@@ -119,9 +119,10 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
 
             drain = pump.DrainAsync(client, drainStop.Token);
 
-            var initialInputs = payload.PendingInputs.ToArray();
+            var initialInputs = payload.PendingInputs.Concat(payload.UncertainInputs ?? []).DistinctBy(x => x.Id).ToArray();
             var initialPrompt = BuildInitialPrompt(payload, handle, attachmentFiles, resumedSession);
             await SendTurnAsync(client, sessionId, pump, work, initialInputs, initialPrompt, consumedInputIds, activeStop.Token);
+            task = task with { RequirementVersion = Math.Max(task.RequirementVersion, initialInputs.Select(x => x.RequirementVersion).DefaultIfEmpty(0).Max()) };
 
             var correctionAttempts = 0;
             while (true)
@@ -144,6 +145,7 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                 {
                     var followUp = BuildSupplementPrompt(newlyArrived);
                     await SendTurnAsync(client, sessionId, pump, work, newlyArrived, followUp, consumedInputIds, activeStop.Token);
+                    task = task with { RequirementVersion = Math.Max(task.RequirementVersion, newlyArrived.Max(x => x.RequirementVersion)) };
                     correctionAttempts = 0;
                     continue;
                 }
@@ -180,7 +182,7 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                     }
 
                     var result = new ExecuteResult(outcome, report.Summary, report.Question, sessionId,
-                        reservation.WorkspaceId, generation, baseRevision, totalElapsed, report, artifactId);
+                        reservation.WorkspaceId, generation, baseRevision, totalElapsed, report, artifactId, task.RequirementVersion);
                     if (outcome != ExecuteOutcome.ReadyForValidation)
                         await WriteHandoffAsync(task.Id, generation, outcome.ToString(), report.Summary, report.Question, report.Blockers);
                     return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId,
@@ -193,7 +195,7 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                     activeWatch.Stop();
                     var totalElapsed = payload.PreviousActiveElapsedMilliseconds + activeWatch.ElapsedMilliseconds;
                     var failResult = new ExecuteResult(ExecuteOutcome.Failed, $"实施 Agent 未返回合法执行报告：{parseError}", null,
-                        sessionId, reservation.WorkspaceId, generation, baseRevision, totalElapsed, null);
+                        sessionId, reservation.WorkspaceId, generation, baseRevision, totalElapsed, null, RequirementVersion: task.RequirementVersion);
                     await WriteHandoffAsync(task.Id, generation, "Failed", failResult.Summary!, null, [parseError ?? "missing_execution_report"]);
                     return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId,
                         new(WorkItemStatus.Failed, JsonSerializer.SerializeToElement(failResult, ContractJson.Create()),
@@ -218,7 +220,7 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                 : "execute_failed";
             if (client is null) processExitConfirmed = command.ProcessExitConfirmed;
             try { await WriteHandoffAsync(task.Id, generation, cancelled ? "Cancelled" : "Interrupted", ex.Message, null, [code]); } catch { }
-            var partial = new ExecuteResult(ExecuteOutcome.Failed, ex.Message, null, sessionId, reservation?.WorkspaceId, generation, baseRevision, totalElapsed, null);
+            var partial = new ExecuteResult(ExecuteOutcome.Failed, ex.Message, null, sessionId, reservation?.WorkspaceId, generation, baseRevision, totalElapsed, null, RequirementVersion: task.RequirementVersion);
             var outcome = new HandlerResult(cancelled ? WorkItemStatus.Cancelled : WorkItemStatus.Failed,
                 JsonSerializer.SerializeToElement(partial, ContractJson.Create()), cancelled ? null : Error(code, ex.Message), processExitConfirmed);
             return await CompleteCleanupAsync(client, drainStop, drain, handle, reservation, work, runId, outcome, () => processExitConfirmed = true, processExitConfirmed);
@@ -301,8 +303,10 @@ public sealed class ExecuteHandler(IProcessHost host, StoragePaths paths, Reposi
                 }
                 if (project.RepositoryType == RepositoryType.Svn && file.HasPropertyChanges)
                 {
+                    foreach (var name in file.BeforeProperties.Keys.Except(file.AfterProperties.Keys, StringComparer.Ordinal))
+                        await command.CheckedAsync(repoOptions.SvnExecutable, ["--non-interactive", "propdel", name, "--", target], codePath, repoOptions.CommandTimeoutSeconds, ct);
                     foreach (var kv in file.AfterProperties)
-                        await command.RunAsync(new(repoOptions.SvnExecutable, ["--non-interactive", "propset", kv.Key, kv.Value, "--", target], codePath), repoOptions.CommandTimeoutSeconds, ct);
+                        await command.CheckedAsync(repoOptions.SvnExecutable, ["--non-interactive", "propset", kv.Key, kv.Value, "--", target], codePath, repoOptions.CommandTimeoutSeconds, ct);
                 }
             }
         }

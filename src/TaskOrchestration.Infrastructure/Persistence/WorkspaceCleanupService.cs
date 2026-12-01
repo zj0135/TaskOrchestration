@@ -1,6 +1,9 @@
 using System.Text.Json;
+using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
+using TaskOrchestration.Core.Abstractions;
 using TaskOrchestration.Core.Contracts;
+using TaskOrchestration.Infrastructure.Artifacts;
 using TaskOrchestration.Infrastructure.Configuration;
 using TaskOrchestration.Infrastructure.Processes;
 using TaskOrchestration.Infrastructure.Repositories;
@@ -12,9 +15,18 @@ namespace TaskOrchestration.Infrastructure.Persistence;
 public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths paths, TimeProvider clock,
     RepositoryOptions? repoOptions = null, ITaskEventNotifier? notifier = null)
 {
+    private readonly SemaphoreSlim cleanupGate = new(1);
     private DateTimeOffset Now => clock.GetUtcNow();
 
     public async Task<CleanupSummaryDto> RunAsync(bool respectAutoSetting = true, TimeSpan? unboundAttachmentMaxAge = null, CancellationToken ct = default)
+    {
+        // The scheduled sweep and manual cleanup must not inspect/delete the same candidate concurrently.
+        await cleanupGate.WaitAsync(ct);
+        try { return await RunExclusiveAsync(respectAutoSetting, unboundAttachmentMaxAge, ct); }
+        finally { cleanupGate.Release(); }
+    }
+
+    private async Task<CleanupSummaryDto> RunExclusiveAsync(bool respectAutoSetting, TimeSpan? unboundAttachmentMaxAge, CancellationToken ct)
     {
         var attachmentCutoff = Now - (unboundAttachmentMaxAge ?? TimeSpan.FromHours(24));
         var cleanedAttachments = await CleanupUnboundAttachmentsAsync(attachmentCutoff, ct);
@@ -23,10 +35,21 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
         var events = new List<TaskEventRecord>();
         var touchedTasks = new HashSet<Guid>();
         var cleanedWorkspaces = 0;
+        var skippedWorkspaces = 0;
 
         foreach (var candidate in candidates)
         {
             ct.ThrowIfCancellationRequested();
+            // PendingCleanup fences new reservations. Repository commands and archive hashing run outside the SQLite writer transaction.
+            if (HasActiveRunnerLockOrManifest(candidate.TargetDirectory, candidate.TaskId, candidate.Workspace.Generation) ||
+                await HasUnpreservedChangesAsync(candidate.Workspace, candidate.TargetDirectory, candidate.Artifacts, ct))
+            {
+                await MarkCleanupResultAsync(candidate.WorkspaceId, WorkspaceCleanupStatus.Skipped, null,
+                    "无法确认当前工作区的全部改动已完整保存或进程已退出，已保留目录。",
+                    evt => { events.Add(evt); touchedTasks.Add(candidate.TaskId); }, ct);
+                skippedWorkspaces++;
+                continue;
+            }
             try
             {
                 if (Directory.Exists(candidate.TargetDirectory))
@@ -54,10 +77,14 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
             try { await notifier.PublishAsync(new(allEvents, cards), CancellationToken.None); } catch { }
         }
 
-        return new(cleanedWorkspaces, batchSkipped.Events.Length, cleanedAttachments);
+        return new(cleanedWorkspaces, skippedWorkspaces, cleanedAttachments);
     }
 
-    private sealed record CleanupCandidate(Guid WorkspaceId, Guid TaskId, string TargetDirectory);
+    private sealed record CleanupCandidate(WorkspaceRecord Workspace, ArtifactRecord[] Artifacts, string TargetDirectory)
+    {
+        public Guid WorkspaceId => Workspace.Id;
+        public Guid TaskId => Workspace.TaskId;
+    }
 
     private async Task<(List<CleanupCandidate> Candidates, TaskNotificationBatch SkippedBatch)> PrepareCandidatesAsync(
         bool respectAutoSetting, CancellationToken ct)
@@ -73,7 +100,7 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
             var failedCutoff = now.AddDays(-settings.FailedWorkspaceRetentionDays);
 
             var activeWorkspaces = await db.Workspaces
-                .Where(w => w.CleanupStatus == WorkspaceCleanupStatus.Active || w.CleanupStatus == WorkspaceCleanupStatus.PendingCleanup)
+                .Where(w => w.CleanupStatus != WorkspaceCleanupStatus.Cleaned)
                 .ToListAsync(ct);
             if (activeWorkspaces.Count == 0) return ([], new TaskNotificationBatch([], []));
 
@@ -86,15 +113,13 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
                 .Select(w => w.TaskId!.Value).Distinct().ToHashSetAsync(ct);
             var pendingInputs = await db.TaskInputs.AsNoTracking()
                 .Where(i => taskIds.Contains(i.TaskId) &&
-                    (i.DeliveryStatus == InputDeliveryStatus.Pending || i.DeliveryStatus == InputDeliveryStatus.Uncertain))
+                    (i.DeliveryStatus == InputDeliveryStatus.Pending || i.DeliveryStatus == InputDeliveryStatus.Sent || i.DeliveryStatus == InputDeliveryStatus.Uncertain))
                 .Select(i => i.TaskId).Distinct().ToHashSetAsync(ct);
             var savedChangeSets = await db.Artifacts.AsNoTracking()
                 .Where(a => taskIds.Contains(a.TaskId) && a.Kind == ArtifactKind.ChangeSet)
                 .ToListAsync(ct);
 
             var result = new List<CleanupCandidate>();
-            var skippedEvents = new List<TaskEventRecord>();
-            var touched = new HashSet<Guid>();
 
             foreach (var ws in activeWorkspaces)
             {
@@ -113,40 +138,12 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
                 var genDir = ResolveGenerationDirectory(ws);
                 if (genDir is null) continue;
 
-                if (HasActiveRunnerLockOrManifest(genDir, ws.TaskId, ws.Generation)) continue;
-
-                if (task.Status == TaskStatus.Failed && ws.CleanupStatus != WorkspaceCleanupStatus.PendingCleanup)
-                {
-                    var hasIntactChangeSet = savedChangeSets.Any(a => a.TaskId == ws.TaskId && File.Exists(a.Path));
-                    if (!hasIntactChangeSet && await HasUnpreservedChangesAsync(ws, genDir, ct))
-                    {
-                        const string reason = "失败任务工作区尚未生成完整成果档案且存在未保存改动，已保留目录。";
-                        ws.CleanupStatus = WorkspaceCleanupStatus.Skipped;
-                        ws.CleanupMessage = reason;
-                        var evt = new TaskEventRecord
-                        {
-                            SourceEventId = Guid.NewGuid(),
-                            TaskId = ws.TaskId,
-                            Type = "workspace.cleanup_skipped",
-                            PayloadJson = JsonData.Write(new { workspaceId = ws.Id, generation = ws.Generation, reason }),
-                            CreatedAtUtc = now
-                        };
-                        db.Events.Add(evt);
-                        skippedEvents.Add(evt);
-                        touched.Add(ws.TaskId);
-                        continue;
-                    }
-                }
-
                 ws.CleanupStatus = WorkspaceCleanupStatus.PendingCleanup;
-                ws.CleanupMessage = null;
-                result.Add(new(ws.Id, ws.TaskId, genDir));
+                result.Add(new(ws, savedChangeSets.Where(a => a.TaskId == ws.TaskId && a.RequirementVersion == task.RequirementVersion).ToArray(), genDir));
             }
 
             await db.SaveChangesAsync(ct);
-            var touchedTasks = touched.Count == 0 ? [] : await db.Tasks.AsNoTracking().Where(t => touched.Contains(t.Id)).ToListAsync(ct);
-            return (result, new TaskNotificationBatch(skippedEvents.Select(TaskProjection.ToEventDto).ToArray(),
-                await TaskProjection.BuildCardsAsync(db, touchedTasks, ct)));
+            return (result, new TaskNotificationBatch([], []));
         }, ct);
     }
 
@@ -197,6 +194,9 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
                     var tid = work.TryGetProperty("taskId", out var tProp) && tProp.ValueKind == JsonValueKind.String ? Guid.Parse(tProp.GetString()!) : Guid.Empty;
                     if (tid != taskId) continue;
                     var gen = root.TryGetProperty("workspaceGeneration", out var gProp) ? gProp.GetInt32() : work.GetProperty("generation").GetInt32();
+                    if (work.TryGetProperty("payload", out var payload) && payload.ValueKind == JsonValueKind.Object &&
+                        payload.TryGetProperty("existingGeneration", out var existing) && existing.ValueKind == JsonValueKind.Number)
+                        gen = existing.GetInt32();
                     if (gen != generation) continue;
                     if (root.TryGetProperty("process", out var proc) && proc.ValueKind == JsonValueKind.Object)
                     {
@@ -213,7 +213,7 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
         return false;
     }
 
-    private async Task<bool> HasUnpreservedChangesAsync(WorkspaceRecord ws, string genDir, CancellationToken ct)
+    private async Task<bool> HasUnpreservedChangesAsync(WorkspaceRecord ws, string genDir, ArtifactRecord[] artifacts, CancellationToken ct)
     {
         var codeDir = Directory.Exists(Path.Combine(genDir, "code")) ? Path.Combine(genDir, "code") : ws.Path;
         if (!Directory.Exists(codeDir)) return false;
@@ -222,25 +222,31 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
         {
             var host = new WindowsProcessHost();
             var cmd = new RepositoryCommand(host);
-            var options = repoOptions ?? new RepositoryOptions();
-            if (ws.RepositoryType == RepositoryType.Git)
+            var options = (repoOptions ?? new RepositoryOptions()) with { CommandTimeoutSeconds = 20 };
+            IRepositoryAdapter adapter = ws.RepositoryType == RepositoryType.Git
+                ? new GitRepositoryAdapter(cmd, options) : new SvnRepositoryAdapter(cmd, options);
+            // Do not stage new SVN files as a side effect of cleanup inspection.
+            if (ws.RepositoryType == RepositoryType.Svn && (await adapter.StatusAsync(codeDir, ct)).Any(x => x.Status.StartsWith("unversioned/", StringComparison.Ordinal)))
+                return true;
+            var changes = await adapter.CollectChangesAsync(JsonData.Read<BranchReference>(ws.RepositoryReferenceJson), ws.BaseRevision, codeDir, ct);
+            if (changes.Files.Length == 0) return false;
+            foreach (var artifact in artifacts)
             {
-                var status = await cmd.RunAsync(new(options.GitExecutable, ["status", "--porcelain"], codeDir), 20, ct);
-                if (status.ExitCode != 0 || !string.IsNullOrWhiteSpace(status.StandardOutput)) return true;
-                if (!string.IsNullOrWhiteSpace(ws.BaseRevision))
-                {
-                    var head = await cmd.RunAsync(new(options.GitExecutable, ["rev-parse", "HEAD"], codeDir), 20, ct);
-                    if (head.ExitCode == 0 && !string.Equals(head.StandardOutput.Trim(), ws.BaseRevision.Trim(), StringComparison.OrdinalIgnoreCase))
-                        return true;
-                }
-                return false;
+                if (!File.Exists(artifact.Path)) continue;
+                await using var file = File.OpenRead(artifact.Path);
+                var sha = Convert.ToHexString(await SHA256.HashDataAsync(file, ct));
+                if (!sha.Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase)) continue;
+                var manifest = await ArtifactPackage.ReadManifestAsync(artifact.Path, ct);
+                if (manifest.TaskId != ws.TaskId || manifest.RunId != artifact.RunId || manifest.BaseRevision != ws.BaseRevision ||
+                    manifest.RequirementVersion != artifact.RequirementVersion || manifest.Files.Length != changes.Files.Length) continue;
+                if (changes.Files.All(change => manifest.Files.Any(saved => saved.Path == change.Path && saved.PreviousPath == change.PreviousPath &&
+                    saved.Kind == change.Kind && saved.BeforeSha256 == Hash(change.BeforeBytes) && saved.AfterSha256 == Hash(change.AfterBytes) &&
+                    SameProperties(saved.BeforeProperties, change.BeforeProperties) && SameProperties(saved.AfterProperties, change.AfterProperties))))
+                    return false;
             }
-            else
-            {
-                var status = await cmd.RunAsync(new(options.SvnExecutable, ["--non-interactive", "status"], codeDir), 20, ct);
-                return status.ExitCode != 0 || !string.IsNullOrWhiteSpace(status.StandardOutput);
-            }
+            return true;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             // Conservative: when repository CLI cannot be verified, preserve Failed workspace directory.
@@ -248,23 +254,28 @@ public sealed class WorkspaceCleanupService(DatabaseStore store, StoragePaths pa
         }
     }
 
+    private static string? Hash(byte[]? bytes) => bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    private static bool SameProperties(Dictionary<string, string> a, Dictionary<string, string> b) =>
+        a.Count == b.Count && a.All(x => b.TryGetValue(x.Key, out var value) && x.Value == value);
+
     private Task MarkCleanupResultAsync(Guid workspaceId, WorkspaceCleanupStatus status, DateTimeOffset? cleanedAt,
         string? message, Action<TaskEventRecord>? collectEvent, CancellationToken ct) =>
         store.WriteAsync(async db =>
         {
             var ws = await db.Workspaces.FindAsync([workspaceId], ct);
             if (ws is null) return true;
+            var repeatedSkip = status == WorkspaceCleanupStatus.Skipped && ws.CleanupMessage == message;
             ws.CleanupStatus = status;
             ws.CleanedAtUtc = cleanedAt;
             ws.CleanupMessage = message;
-            if (status == WorkspaceCleanupStatus.Cleaned)
+            if (status == WorkspaceCleanupStatus.Cleaned || (status == WorkspaceCleanupStatus.Skipped && !repeatedSkip))
             {
                 var evt = new TaskEventRecord
                 {
                     SourceEventId = Guid.NewGuid(),
                     TaskId = ws.TaskId,
-                    Type = "workspace.cleaned",
-                    PayloadJson = JsonData.Write(new { workspaceId = ws.Id, generation = ws.Generation }),
+                    Type = status == WorkspaceCleanupStatus.Cleaned ? "workspace.cleaned" : "workspace.cleanup_skipped",
+                    PayloadJson = JsonData.Write(new { workspaceId = ws.Id, generation = ws.Generation, reason = message }),
                     CreatedAtUtc = Now
                 };
                 db.Events.Add(evt);

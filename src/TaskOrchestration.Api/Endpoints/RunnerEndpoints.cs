@@ -68,10 +68,10 @@ public static class RunnerEndpoints
             var form = await request.ReadFormAsync(ct);
             var lease = System.Text.Json.JsonSerializer.Deserialize<LeaseReference>(form["lease"].ToString(), JsonData.Options)
                 ?? throw new DomainException("validation_failed", "Missing lease.");
-            await queue.EnsureValidLeaseAsync(lease, ct);
             var taskId = Guid.Parse(form["taskId"].ToString());
             var runId = Guid.Parse(form["runId"].ToString());
             var kind = Enum.Parse<ArtifactKind>(form["kind"].ToString());
+            await queue.EnsureArtifactOwnerAsync(lease, taskId, runId, kind, ct);
             var reqVer = int.Parse(form["requirementVersion"].ToString(), System.Globalization.CultureInfo.InvariantCulture);
             var revision = form["revision"].ToString();
             var name = form["name"].ToString();

@@ -33,10 +33,11 @@ internal static class BackupCli
             {
                 if (string.IsNullOrWhiteSpace(output) || string.IsNullOrWhiteSpace(targetRoot))
                 {
-                    Console.Error.WriteLine("Usage: restore --backup <backup-dir> --target <data-root> [--overwrite]");
+                    Console.Error.WriteLine("Usage: restore --backup <backup-dir> --target <data-root> [--overwrite] [--source-isolated]");
                     return 2;
                 }
-                var verification = await BackupService.RestoreBackupAsync(Path.GetFullPath(output), Path.GetFullPath(targetRoot), overwrite);
+                var verification = await BackupService.RestoreBackupAsync(Path.GetFullPath(output), Path.GetFullPath(targetRoot), overwrite,
+                    sourceIsolated: args.Contains("--source-isolated", StringComparer.OrdinalIgnoreCase));
                 Console.WriteLine(JsonSerializer.Serialize(verification, ContractJson.Create()));
                 return verification.Passed ? 0 : 1;
             }

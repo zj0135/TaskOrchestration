@@ -177,34 +177,32 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
         await flushGate.WaitAsync(ct);
         try
         {
-            // A transient API/network failure here must not starve the completion loop below,
-            // otherwise a finished work item can never report and the task stays "running".
-            try { await FlushEventsAsync(ct); }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-            { logger.LogDebug("Event flush deferred: {Error}", ex.Message); }
-
+            // Completion is independent of event delivery. The API accepts late events for the same confirmed terminal lease.
             foreach (var file in Directory.EnumerateFiles(state.CompletionsDirectory, "*.json"))
             {
                 var item = await state.ReadAsync<CompleteWorkRequest>(file, ct);
                 if (active.TryGetValue(item.Lease.WorkItemId, out var writing) && !writing.Execution.IsCompleted) continue;
-                // A worker may have produced its final event after the first directory enumeration.
-                // Flush again after its completion file exists, before closing the server lease.
-                await FlushEventsAsync(ct);
                 try
                 {
                     var response = await api.PostAsync<CompletionResponse>($"/api/runner/work/{item.Lease.WorkItemId}/complete", item, ct);
                     File.Delete(file);
                     if (response.Status != WorkItemStatus.Reconciling) state.RemoveManifest(item.Lease.WorkItemId);
+                    else needsReconcile = true;
                     if (active.TryRemove(item.Lease.WorkItemId, out var running)) { await running.Execution; running.Stop.Dispose(); }
                     logger.LogInformation("Work {WorkId} reported as {Status}.", response.WorkItemId, response.Status);
                 }
                 catch (RunnerApiException ex) when (ex.Status == 409)
                 {
                     state.Reject(file);
+                    needsReconcile = true;
                     if (active.TryRemove(item.Lease.WorkItemId, out var running)) { await running.CancelAsync(); await running.Execution; running.Stop.Dispose(); }
                     logger.LogWarning("Completion retained for reconciliation: {WorkId}, {Code}.", item.Lease.WorkItemId, ex.Code);
                 }
+                catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException or IOException or RunnerApiException)
+                { logger.LogDebug("Completion deferred for {WorkId}: {Error}", item.Lease.WorkItemId, ex.Message); }
             }
+            await FlushDeliveryReportsAsync(ct);
+            await FlushEventsAsync(ct);
         }
         finally { flushGate.Release(); }
     }
@@ -212,7 +210,9 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
     {
         foreach (var file in Directory.EnumerateFiles(state.EventsDirectory, "*.json"))
         {
-            var item = await state.ReadAsync<RunnerEventDto>(file, ct);
+            RunnerEventDto item;
+            try { item = await state.ReadAsync<RunnerEventDto>(file, ct); }
+            catch (JsonException) { state.Reject(file); continue; }
             try
             {
                 var ack = await api.PostAsync<ReportEventsResponse>(ApiRoutes.ReportEvents, new ReportEventsRequest([item]), ct);
@@ -223,13 +223,35 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
             { state.Reject(file); logger.LogWarning("Retained rejected event {EventId}: {Code}", item.SourceEventId, ex.Code); }
             // A rejected payload/identity (400) or any other non-retryable 4xx can never succeed on retry.
             // Quarantine it instead of blocking every later event and the completion loop behind it.
-            catch (RunnerApiException ex) when (ex.Status is >= 400 and < 500)
+            catch (RunnerApiException ex) when (ex.Status is >= 400 and < 500 && ex.Status is not (408 or 429))
             { state.Reject(file); logger.LogWarning("Rejected invalid event {EventId}: {Status} {Code}", item.SourceEventId, ex.Status, ex.Code); }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException or IOException or RunnerApiException)
+            { logger.LogDebug("Event {EventId} deferred: {Error}", item.SourceEventId, ex.Message); }
+        }
+    }
+    private async Task FlushDeliveryReportsAsync(CancellationToken ct)
+    {
+        foreach (var file in Directory.EnumerateFiles(state.DeliveryReportsDirectory, "*.json"))
+        {
+            var pending = await state.ReadAsync<PendingDeliveryReport>(file, ct);
+            if (active.TryGetValue(pending.Lease.WorkItemId, out var running) &&
+                (!running.Execution.IsCompleted || !File.Exists(Path.Combine(state.CompletionsDirectory, $"{pending.Lease.WorkItemId}.json")))) continue;
+            try
+            {
+                await ValidationRunner.UploadJsonArtifactAsync(api, pending.Lease, paths, pending.TaskId, pending.RunId,
+                    ArtifactKind.Delivery, pending.RequirementVersion, pending.Result.Revision ?? pending.BaseRevision,
+                    $"delivery-v{pending.RequirementVersion}.json", pending.Result, ct);
+                File.Delete(file);
+            }
+            catch (RunnerApiException ex) when (ex.Status == 409)
+            { state.Reject(file); logger.LogWarning("Delivery evidence retained for reconciliation: {Error}", ex.Message); }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException or IOException or RunnerApiException)
+            { logger.LogDebug("Delivery evidence deferred: {Error}", ex.Message); }
         }
     }
     private Task SaveManifestAsync(Active running) => state.SaveManifestAsync(new(
         running.Claim, running.Status, running.Process, DateTimeOffset.UtcNow,
-        running.Claim.Work.Generation, running.Status is RunStatus.Finished or RunStatus.Cancelled));
+        RunnerState.WorkspaceGenerationFor(running.Claim), running.Status is RunStatus.Finished or RunStatus.Cancelled));
 
     private async Task RecoverRetainedManifestsAsync(CancellationToken ct)
     {
@@ -240,7 +262,7 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
             catch (Exception ex) { logger.LogWarning("Corrupt manifest {File}: {Error}", Path.GetFileName(file), ex.Message); continue; }
 
             var completionFile = Path.Combine(state.CompletionsDirectory, $"{manifest.Work.Work.Id}.json");
-            if (File.Exists(completionFile) || manifest.ProcessExitConfirmed) continue;
+            if (File.Exists(completionFile)) continue;
 
             var alive = WindowsProcessHost.IsProcessAlive(manifest.Process);
             var exitConfirmed = !alive;
@@ -251,7 +273,15 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
             }
 
             if (exitConfirmed && manifest.Work.Work.TaskId is { } tid && manifest.Work.Work.RunId is { } rid)
-                await TryReleaseLocalWorkspaceMetadataAsync(tid, rid, Math.Max(1, manifest.WorkspaceGeneration > 0 ? manifest.WorkspaceGeneration : manifest.Work.Work.Generation), ct);
+                await TryReleaseLocalWorkspaceMetadataAsync(tid, rid, RunnerState.WorkspaceGenerationFor(manifest.Work), ct);
+
+            var deliveryFile = state.DeliveryReportPath(manifest.Work.Work.Id);
+            if (exitConfirmed && File.Exists(deliveryFile))
+            {
+                var delivery = await state.ReadAsync<PendingDeliveryReport>(deliveryFile, ct);
+                await state.SaveCompletionAsync(new(manifest.Work.Lease, Guid.NewGuid(), WorkItemStatus.Succeeded,
+                    JsonSerializer.SerializeToElement(delivery.Result, ContractJson.Create()), null, true), ct);
+            }
 
             await state.AppendEventAsync(Event(manifest.Work, "runner.crashed_reconciled",
                 new { workItemId = manifest.Work.Work.Id, exitConfirmed, previousPid = manifest.Process?.ProcessId }), ct);
@@ -290,7 +320,7 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
                 var confirmed = manifest.ProcessExitConfirmed || (!alive && manifest.Status == RunStatus.Interrupted);
                 filesByWorkId[manifest.Work.Work.Id] = file;
                 reports.Add(new(manifest.Work.Lease, manifest.Status, manifest.Work.Work.TaskId, manifest.Work.Work.RunId,
-                    manifest.WorkspaceGeneration > 0 ? manifest.WorkspaceGeneration : manifest.Work.Work.Generation,
+                    RunnerState.WorkspaceGenerationFor(manifest.Work),
                     confirmed, alive, manifest.UpdatedAtUtc));
             }
             catch { }

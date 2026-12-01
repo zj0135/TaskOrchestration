@@ -3,7 +3,7 @@
 版本：0.5  
 日期：2026-11-30  
 设计基线：[design-v1.md v0.5](design-v1.md)  
-当前状态：M0～M3（T-001～T-025）已完成；M4～M6 尚未开始。M2 见 [仓库与配置页面说明](m2-repositories-and-settings.md)。接入结论见 [ACP 接入记录](acp-integration.md)，M1 见 [持久化与调度说明](m1-foundation.md)，启动见 [README](../README.md)。测试验证文件仅保留本地。
+当前状态：M0～M6（T-001～T-038）已有完成记录；2026-12-01 对 M3～M5 的补充审查发现 16 项缺陷，现已完成本地修复与专项回归，见 [审查报告](review-m3-m5-2026-12-01.md) 与 [修复记录](fixes-m3-m5-2026-12-01.md)。本次验证范围以修复记录为准，历史验收未全部重跑。M2 见 [仓库与配置页面说明](m2-repositories-and-settings.md)。接入结论见 [ACP 接入记录](acp-integration.md)，M1 见 [持久化与调度说明](m1-foundation.md)，启动见 [README](../README.md)。测试验证文件仅保留本地。
 
 ## 1. 执行规则
 

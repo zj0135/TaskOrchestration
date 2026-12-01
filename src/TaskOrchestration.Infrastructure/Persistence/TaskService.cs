@@ -164,15 +164,25 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
 
         DeliveryRecordDto? delivery = null;
         var projectConfig = ConfigurationService.ToDto(project);
+        var completedDelivery = await db.WorkItems.AsNoTracking().Where(x => x.TaskId == id && x.Kind == WorkItemKind.Deliver &&
+            x.Status == WorkItemStatus.Succeeded && x.ResultJson != null).OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+        if (completedDelivery is not null)
+        {
+            var payload = JsonData.Read<DeliverWork>(completedDelivery.PayloadJson);
+            var result = JsonData.Read<DeliverResult>(completedDelivery.ResultJson!);
+            if (payload.RequirementVersion == task.RequirementVersion)
+                delivery = new(payload.ArtifactId, result.Target, payload.Project.DeliverySettings.Mode, task.DeliveryStatus,
+                    result.Revision, result.Branch, result.CommitMessage, result.ErrorMessage ?? task.WaitingReason, completedDelivery.CreatedAtUtc);
+        }
         var deliveryArtifact = await db.Artifacts.AsNoTracking().Where(x => x.TaskId == id && x.Kind == ArtifactKind.Delivery)
             .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
-        if (deliveryArtifact is not null && File.Exists(deliveryArtifact.Path))
+        if (delivery is null && deliveryArtifact is not null && deliveryArtifact.RequirementVersion == task.RequirementVersion && File.Exists(deliveryArtifact.Path))
         {
             var dr = JsonData.Read<DeliverResult>(await File.ReadAllTextAsync(deliveryArtifact.Path, ct));
             delivery = new(artifact?.Id ?? deliveryArtifact.Id, dr.Target, projectConfig.DeliverySettings.Mode,
                 task.DeliveryStatus, dr.Revision, dr.Branch, dr.CommitMessage, dr.ErrorMessage ?? task.WaitingReason, deliveryArtifact.CreatedAtUtc);
         }
-        else if (artifact is not null)
+        else if (delivery is null && artifact is not null)
         {
             var target = !string.IsNullOrWhiteSpace(projectConfig.DeliverySettings.Target)
                 ? projectConfig.DeliverySettings.Target!.Trim()
@@ -338,23 +348,19 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
             Receipts.CheckVersion(task.Version, request.ExpectedVersion);
             ConfigurationService.Require(task.DeliveryStatus == DeliveryStatus.Uncertain, "当前任务没有待核实的交付记录。");
 
-            var latestArtifact = await db.Artifacts.AsNoTracking()
-                .Where(x => x.TaskId == id && x.Kind == ArtifactKind.ChangeSet)
+            var previousDelivery = await db.WorkItems.AsNoTracking().Where(x => x.TaskId == id && x.Kind == WorkItemKind.Deliver)
                 .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct)
-                ?? throw new DomainException("artifact_not_found", "未找到交付关联的变更成果。");
-            var project = ConfigurationService.ToDto(await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct));
-            var workspace = await db.Workspaces.AsNoTracking()
-                .Where(x => x.TaskId == id && x.State == "Ready")
-                .OrderByDescending(x => x.Generation).FirstOrDefaultAsync(ct)
-                ?? throw new DomainException("workspace_missing", "未找到可用工作区。");
+                ?? throw new DomainException("delivery_missing", "未找到需要核实的交付操作。");
+            var original = JsonData.Read<DeliverWork>(previousDelivery.PayloadJson);
 
             var now = Now;
             task.UpdatedAtUtc = now;
-            var plan = OrchestrationWorkPlanner.BuildDeliverPlan(task, project, latestArtifact.Id, workspace.Generation,
-                workspace.BaseRevision, inspectOnly: true, completionSummary: null);
+            var plan = new WorkPlan(WorkItemKind.Deliver, $"deliver-inspect:{id}:{request.OperationId}",
+                JsonData.Element(original with { Task = TaskProjection.ToTaskDto(task), InspectOnly = true }),
+                TaskId: id, ProjectId: task.ProjectId, RunId: previousDelivery.RunId, Generation: original.WorkspaceGeneration);
             queue.AddWork(db, plan);
             OrchestrationCompletionPolicy.AddTaskEvent(db, task.Id, task.CurrentRunId, null, "task.delivery_verify_requested",
-                new { artifactId = latestArtifact.Id }, now);
+                new { artifactId = original.ArtifactId }, now);
 
             await db.SaveChangesAsync(ct);
             var result = TaskProjection.ToTaskDto(task);
@@ -378,7 +384,7 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
             var task = await db.Tasks.FindAsync([id], ct) ?? throw ConfigurationService.NotFound("Task");
             Receipts.CheckVersion(task.Version, request.ExpectedVersion);
             var allowed = TaskPresentation.AllowedActions(task.Status, task.CancellationRequested, task.DeliveryStatus);
-            ConfigurationService.Require(allowed.Contains(TaskAction.Continue) || allowed.Contains(TaskAction.AddInput), "当前任务状态不允许发起继续修改。");
+            ConfigurationService.Require(allowed.Contains(TaskAction.Continue) || task.Status == TaskStatus.Ready, "当前任务状态不允许发起继续修改。");
             if (request.RequirementVersion != task.RequirementVersion)
                 throw new DomainException("requirement_version_mismatch", "任务需求已变更，请刷新后重试。", 409);
 
@@ -488,7 +494,6 @@ public sealed class TaskService(DatabaseStore store, WorkQueue queue, TimeProvid
                 }
                 else
                 {
-                    input.DeliveryStatus = InputDeliveryStatus.Acknowledged;
                     task.Status = TaskStatus.Submitted;
                     task.WaitingReason = null;
                     if (await OrchestrationWorkPlanner.TryBuildDispatchPlanAsync(db, task, $"input:{input.Id:N}", now, ct) is { } plan)

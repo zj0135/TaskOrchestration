@@ -43,6 +43,9 @@ public sealed class DispatchHandler(IProcessHost host, StoragePaths paths, Runne
 
             drain = pump.DrainAsync(client, drainStop.Token);
             var prompt = BuildPrompt(payload);
+            var consumedInputs = payload.Inputs.Where(x => x.DeliveryStatus != InputDeliveryStatus.Acknowledged).ToArray();
+            foreach (var input in consumedInputs)
+                await api.AcknowledgeInputAsync(work.Work.Id, new(work.Lease, input.Id, InputDeliveryStatus.Sent), ct);
             string? validationError = null;
             for (var attempt = 0; attempt < 3; attempt++)
             {
@@ -53,6 +56,8 @@ public sealed class DispatchHandler(IProcessHost host, StoragePaths paths, Runne
                     $"你上一轮的输出不符合格式或候选范围校验：{validationError}\n候选：{candidatesSummary}\n请仅输出严格符合要求的一个 JSON 对象：要么是 {{\"agentProfileId\":\"<候选UUID>\",\"reason\":\"<分配理由>\"}}，要么是 {{\"question\":\"<澄清问题>\"}}。";
                 await client.PromptAsync(sessionId, textToSend, ct);
                 await pump.FlushTurnMessagesAsync(client);
+                foreach (var input in consumedInputs)
+                    await api.AcknowledgeInputAsync(work.Work.Id, new(work.Lease, input.Id, InputDeliveryStatus.Acknowledged), ct);
 
                 var raw = pump.CurrentTurnText();
                 if (TryValidateDecision(raw, payload.CandidateWorkers, out var decision, out validationError))

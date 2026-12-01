@@ -5,6 +5,8 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using TaskOrchestration.Core.Contracts;
 using TaskOrchestration.Infrastructure.Configuration;
+using TaskOrchestration.Infrastructure.Workspaces;
+using TaskStatus = TaskOrchestration.Core.Contracts.TaskStatus;
 
 namespace TaskOrchestration.Infrastructure.Persistence;
 
@@ -105,7 +107,7 @@ public static class BackupService
     }
 
     public static async Task<DataVerificationResult> RestoreBackupAsync(string backupDirectory, string targetDataRoot,
-        bool overwrite = false, CancellationToken ct = default)
+        bool overwrite = false, CancellationToken ct = default, bool sourceIsolated = false)
     {
         var manifestPath = Path.Combine(backupDirectory, "backup-manifest.json");
         if (!File.Exists(manifestPath))
@@ -119,6 +121,15 @@ public static class BackupService
         var actualDbSha = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(backupDbPath, ct))).ToLowerInvariant();
         if (!string.Equals(actualDbSha, manifest.DatabaseSha256, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Backup database SHA-256 verification failed.");
+
+        var backupOptions = new DbContextOptionsBuilder<OrchestrationDbContext>()
+            .UseSqlite(new SqliteConnectionStringBuilder { DataSource = backupDbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()).Options;
+        await using (var backupDb = new OrchestrationDbContext(backupOptions))
+        {
+            if (!sourceIsolated && await backupDb.WorkItems.AnyAsync(w => w.Status == WorkItemStatus.Pending || w.Status == WorkItemStatus.Leased ||
+                w.Status == WorkItemStatus.Running || w.Status == WorkItemStatus.Reconciling, ct))
+                throw new InvalidOperationException("备份包含未完成工作。请先停止或隔离原 API/Runner，再使用 --source-isolated 恢复；恢复不会自动重放旧交付。");
+        }
 
         var targetRootFull = Path.GetFullPath(targetDataRoot);
         var targetPaths = StoragePaths.Create(targetRootFull, targetRootFull);
@@ -141,22 +152,74 @@ public static class BackupService
         CopyDirectoryContents(Path.Combine(backupDirectory, "workspaces"), targetPaths.Workspaces, skipLockFiles: true, ct);
 
         // Rebase absolute stored paths when restoring to another data root so file downloads and inspection work seamlessly.
-        var srcPaths = StoragePaths.Create(manifest.SourceRoot, manifest.SourceRoot);
         var targetDbOptions = new DbContextOptionsBuilder<OrchestrationDbContext>()
             .UseSqlite(new SqliteConnectionStringBuilder { DataSource = targetPaths.Database, ForeignKeys = true, Pooling = false }.ToString())
             .Options;
         await using (var db = new OrchestrationDbContext(targetDbOptions))
         {
             foreach (var att in await db.Attachments.ToListAsync(ct))
-                att.Path = RebasePath(att.Path, srcPaths.Attachments, targetPaths.Attachments);
+                att.Path = RebasePath(att.Path, Path.Combine(manifest.SourceRoot, "attachments"), targetPaths.Attachments);
             foreach (var art in await db.Artifacts.ToListAsync(ct))
-                art.Path = RebasePath(art.Path, srcPaths.Artifacts, targetPaths.Artifacts);
+                art.Path = RebasePath(art.Path, Path.Combine(manifest.SourceRoot, "artifacts"), targetPaths.Artifacts);
             foreach (var ws in await db.Workspaces.ToListAsync(ct))
-                ws.Path = RebasePath(ws.Path, srcPaths.Workspaces, targetPaths.Workspaces);
+                ws.Path = RebasePath(ws.Path, Path.Combine(manifest.SourceRoot, "runner", "workspaces"), targetPaths.Workspaces);
             await db.SaveChangesAsync(ct);
         }
 
-        return await VerifyDataDirectoryAsync(targetRootFull, manifest, ct);
+        var verified = await VerifyDataDirectoryAsync(targetRootFull, manifest, ct);
+        if (!verified.Passed) return verified;
+        var recoveryEvents = await ResetRestoredExecutionAsync(targetDbOptions, targetPaths, ct);
+        return await VerifyDataDirectoryAsync(targetRootFull, manifest with { EventCount = manifest.EventCount + recoveryEvents }, ct);
+    }
+
+    private static async Task<int> ResetRestoredExecutionAsync(DbContextOptions<OrchestrationDbContext> options, StoragePaths paths, CancellationToken ct)
+    {
+        await using var db = new OrchestrationDbContext(options);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var outstanding = await db.WorkItems.Where(w => w.Status == WorkItemStatus.Pending || w.Status == WorkItemStatus.Leased ||
+            w.Status == WorkItemStatus.Running || w.Status == WorkItemStatus.Reconciling).ToListAsync(ct);
+        var taskIds = outstanding.Where(w => w.TaskId.HasValue).Select(w => w.TaskId!.Value).Distinct().ToArray();
+        var uncertainDeliveries = outstanding.Where(w => w.Kind == WorkItemKind.Deliver && w.Status != WorkItemStatus.Pending).Select(w => w.TaskId).ToHashSet();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var work in outstanding)
+        {
+            work.Status = WorkItemStatus.Failed;
+            work.ProcessExitConfirmed = true;
+            work.LeaseOwner = null; work.LeaseToken = null; work.LeaseExpiresAtUtc = null;
+            work.LastErrorJson = JsonData.Write(new ApiError("about:blank", "restored_interrupted", 409, "restored_interrupted",
+                "原执行环境已隔离；备份中的未完成操作已停止，需显式恢复或核实远端。", work.Id.ToString("N")));
+        }
+        foreach (var run in await db.Runs.Where(r => taskIds.Contains(r.TaskId) &&
+            (r.Status == RunStatus.Preparing || r.Status == RunStatus.Running || r.Status == RunStatus.Cancelling || r.Status == RunStatus.Interrupted)).ToListAsync(ct))
+        { run.Status = RunStatus.Interrupted; run.FinishedAtUtc = now; }
+        foreach (var input in await db.TaskInputs.Where(i => taskIds.Contains(i.TaskId) && i.DeliveryStatus == InputDeliveryStatus.Sent).ToListAsync(ct))
+            input.DeliveryStatus = InputDeliveryStatus.Uncertain;
+        foreach (var task in await db.Tasks.Where(t => taskIds.Contains(t.Id)).ToListAsync(ct))
+        {
+            var uncertain = uncertainDeliveries.Contains(task.Id) || task.DeliveryStatus == DeliveryStatus.Uncertain;
+            task.Status = uncertain ? TaskStatus.Delivering : TaskStatus.Failed;
+            task.DeliveryStatus = uncertain ? DeliveryStatus.Uncertain : DeliveryStatus.None;
+            task.CancellationRequested = false;
+            task.UpdatedAtUtc = now;
+            task.WaitingReason = uncertain ? "备份恢复前的交付结果需要核实，已阻止重复提交。" : "已从备份恢复并停止原执行尝试，可重试；中断工作区快照已保留，重建使用完整成果与固定基准。";
+            db.Events.Add(new() { SourceEventId = Guid.NewGuid(), TaskId = task.Id, Type = "task.restored_interrupted",
+                PayloadJson = JsonData.Write(new { uncertainDelivery = uncertain }), CreatedAtUtc = now });
+        }
+        foreach (var workspace in await db.Workspaces.Where(w => taskIds.Contains(w.TaskId) && w.CleanupStatus != WorkspaceCleanupStatus.Cleaned).ToListAsync(ct))
+        {
+            workspace.OwningRunId = null;
+            workspace.State = "RecoveryRequired";
+            var metadata = Path.Combine(paths.Workspaces, workspace.TaskId.ToString("N"), $"g{workspace.Generation}", "workspace.json");
+            if (File.Exists(metadata))
+            {
+                var local = JsonData.Read<WorkspaceManifest>(await File.ReadAllTextAsync(metadata, ct));
+                await WorkspaceManager.WriteAtomicAsync(metadata, local with { OwningRunId = null, State = "RecoveryRequired" }, ct);
+            }
+        }
+        db.Runners.RemoveRange(await db.Runners.ToListAsync(ct));
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return taskIds.Length;
     }
 
     public static async Task<DataVerificationResult> VerifyDataDirectoryAsync(string dataRoot, BackupManifest? expected = null, CancellationToken ct = default)
@@ -194,6 +257,13 @@ public static class BackupService
             foreach (var att in attRows)
             {
                 if (!File.Exists(att.Path)) errors.Add($"Missing attachment file '{att.Path}' ({att.Id}).");
+                else
+                {
+                    await using var file = File.OpenRead(att.Path);
+                    if (file.Length != att.LengthBytes) errors.Add($"Attachment length mismatch for '{att.Id}'.");
+                    var sha = Convert.ToHexString(await SHA256.HashDataAsync(file, ct));
+                    if (!sha.Equals(att.Sha256, StringComparison.OrdinalIgnoreCase)) errors.Add($"Attachment SHA-256 mismatch for '{att.Id}'.");
+                }
             }
 
             var artRows = await db.Artifacts.AsNoTracking().ToListAsync(ct);

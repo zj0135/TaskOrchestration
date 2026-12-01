@@ -16,6 +16,8 @@ public sealed class WorkspaceRegistry(DatabaseStore store, StoragePaths paths)
         var existing = await db.Workspaces.SingleOrDefaultAsync(x => x.TaskId == request.TaskId && x.Generation == request.Generation, ct);
         if (existing is not null)
         {
+            if (existing.CleanupStatus is Core.Contracts.WorkspaceCleanupStatus.PendingCleanup or Core.Contracts.WorkspaceCleanupStatus.Cleaned)
+                throw new DomainException("workspace_reclaimed", "Workspace is being cleaned or has been removed; use a new generation.", 409);
             if (existing.OwningRunId is { } owner && owner != request.RunId) throw new DomainException("workspace_in_use", "Workspace is owned by another run.", 409);
             ConfigurationService.Require(existing.BaseRevision == request.BaseRevision && existing.RepositoryReferenceJson == JsonData.Write(request.Branch), "Workspace base reference cannot change.");
             existing.OwningRunId = request.RunId;

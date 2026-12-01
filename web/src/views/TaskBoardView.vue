@@ -200,7 +200,6 @@ onMounted(async () => {
   } catch {
     // Non-fatal: board can still render without project filter options.
   }
-  await fetchData()
   unsubscribe = await subscribeBoard({
     onUpdated: () => void fetchData(),
     onReconnected: () => void fetchData(),
@@ -208,6 +207,7 @@ onMounted(async () => {
       liveConnected.value = connected
     },
   })
+  await fetchData()
 })
 
 onUnmounted(() => {

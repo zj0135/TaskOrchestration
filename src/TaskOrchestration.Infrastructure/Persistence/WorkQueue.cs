@@ -88,6 +88,7 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
             {
                 if (total >= settings.MaxConcurrentRuns || claimed.Count >= request.AvailableSlots) break;
                 if (work.Kind != WorkItemKind.Dispatch && ordinary >= settings.MaxConcurrentRuns - settings.DispatcherReservedSlots) continue;
+                if (work.TaskId is { } workTaskId && active.Any(x => x.TaskId == workTaskId)) continue;
                 var deliverTarget = DeliveryTargetKey(work);
                 if (deliverTarget is not null && activeDeliverTargets.Contains(deliverTarget)) continue;
                 AgentProfileDto? profile = null;
@@ -189,6 +190,11 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         var input = await db.TaskInputs.FindAsync([request.InputId], ct) ?? throw ConfigurationService.NotFound("Input");
         ConfigurationService.Require(input.TaskId == work.TaskId && request.Status is InputDeliveryStatus.Sent or InputDeliveryStatus.Acknowledged or InputDeliveryStatus.Uncertain, "Invalid input acknowledgement.");
         if (input.DeliveryStatus != InputDeliveryStatus.Acknowledged) input.DeliveryStatus = request.Status;
+        if (request.Status == InputDeliveryStatus.Acknowledged && work.RunId is { } rid && await db.Runs.FindAsync([rid], ct) is { } run)
+        {
+            run.LastAcknowledgedInputId = input.Id;
+            if (work.Kind == WorkItemKind.Execute) run.RequirementVersion = Math.Max(run.RequirementVersion, input.RequirementVersion);
+        }
         return true;
     }, ct);
 
@@ -209,7 +215,7 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
                     if (duplicate.SourceHash != hash) throw new DomainException("idempotency_conflict", "Event id already has different contents.", 409);
                     acknowledged.Add(item.SourceEventId); continue;
                 }
-                var work = await GetValidAsync(db, item.Lease, ct);
+                var work = await GetReportOwnerAsync(db, item.Lease, ct);
                 ConfigurationService.Require(item.TaskId == work.TaskId && item.RunId == work.RunId, "Event task/run do not match work ownership.");
                 var record = new TaskEventRecord
                 {
@@ -259,6 +265,10 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
                 return (new CompletionResponse(work.Id, work.Status), await BuildBatchAsync(db, [unconfirmed], [], ct));
             }
             if (request.Status == WorkItemStatus.Failed && request.Error is null) throw new DomainException("validation_failed", "Failed work requires an error.");
+            // A release RPC may have failed. Confirmed completion must release ownership before planning the next turn.
+            if (work.RunId is { } completedRun)
+                foreach (var workspace in await db.Workspaces.Where(x => x.OwningRunId == completedRun).ToListAsync(ct))
+                    workspace.OwningRunId = null;
             var transition = policy is OrchestrationCompletionPolicy
                 ? await OrchestrationCompletionPolicy.PlanAsync(db, work, request, Now, ct)
                 : policy.Plan(ToDto(work), request);
@@ -408,6 +418,9 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
 
                 if (report.ProcessExitConfirmed && (work.Status == WorkItemStatus.Reconciling || report.Status == RunStatus.Interrupted))
                 {
+                    if (task is not null)
+                        foreach (var input in await db.TaskInputs.Where(x => x.TaskId == task.Id && x.DeliveryStatus == InputDeliveryStatus.Sent).ToListAsync(ct))
+                            input.DeliveryStatus = InputDeliveryStatus.Uncertain;
                     ApplyInterruptedReconciliation(db, work, task, run, now, events);
                     if (task is not null)
                     {
@@ -456,19 +469,20 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
         if (task is null) return;
         task.UpdatedAtUtc = now;
 
-        if (cancelRequested)
+        if (work.Kind == WorkItemKind.Deliver)
+        {
+            task.CancellationRequested = false;
+            task.DeliveryStatus = DeliveryStatus.Uncertain;
+            task.Status = TaskStatus.Delivering;
+            task.WaitingReason = "交付执行进程在确认结果前中断，远端状态待核实，请先点击“核实远端交付”。";
+            events.Add(AddEvent(db, work, "task.delivery_uncertain", new { target = "", message = task.WaitingReason }));
+        }
+        else if (cancelRequested)
         {
             task.CancellationRequested = false;
             task.Status = TaskStatus.Cancelled;
             task.WaitingReason = null;
             events.Add(AddEvent(db, work, "task.cancelled", new { reconciled = true }));
-        }
-        else if (work.Kind == WorkItemKind.Deliver)
-        {
-            task.DeliveryStatus = DeliveryStatus.Uncertain;
-            task.Status = TaskStatus.Delivering;
-            task.WaitingReason = "交付执行进程在确认结果前中断，远端状态待核实，请先点击“核实远端交付”。";
-            events.Add(AddEvent(db, work, "task.delivery_uncertain", new { target = "", message = task.WaitingReason }));
         }
         else
         {
@@ -518,6 +532,24 @@ public sealed class WorkQueue(DatabaseStore store, RunnerConnectionOptions timin
     {
         await using var db = store.CreateContext();
         await GetValidAsync(db, lease, ct);
+    }
+
+    public async Task EnsureArtifactOwnerAsync(LeaseReference lease, Guid taskId, Guid runId, ArtifactKind kind, CancellationToken ct)
+    {
+        await using var db = store.CreateContext();
+        var work = kind == ArtifactKind.Delivery ? await GetReportOwnerAsync(db, lease, ct) : await GetValidAsync(db, lease, ct);
+        ConfigurationService.Require(work.TaskId == taskId && work.RunId == runId &&
+            (kind != ArtifactKind.Delivery || work.Kind == WorkItemKind.Deliver), "Artifact does not belong to this work.");
+    }
+
+    private async Task<WorkItemRecord> GetReportOwnerAsync(OrchestrationDbContext db, LeaseReference lease, CancellationToken ct)
+    {
+        var work = await db.WorkItems.FindAsync([lease.WorkItemId], ct);
+        // This only permits append-only evidence for a completed, fenced attempt; it never permits changing task state.
+        var terminal = work is { ProcessExitConfirmed: true } && work.Status is WorkItemStatus.Succeeded or WorkItemStatus.Failed or WorkItemStatus.Cancelled;
+        if (IsValid(work, lease, Now) || (terminal && work!.LeaseOwner == lease.RunnerId && work.LeaseToken == lease.LeaseToken && work.Generation == lease.Generation))
+            return work!;
+        throw StaleLease();
     }
 
     private async Task<WorkItemRecord> GetValidAsync(OrchestrationDbContext db, LeaseReference lease, CancellationToken ct)

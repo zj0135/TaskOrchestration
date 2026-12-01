@@ -42,6 +42,15 @@ public static class ArtifactPackage
     public const int MaxPreviewBytes = 256 * 1024;
     private static readonly JsonSerializerOptions Json = ContractJson.Create();
 
+    public static async Task<ArtifactManifest> ReadManifestAsync(string zipPath, CancellationToken ct = default)
+    {
+        using var zip = ZipFile.OpenRead(zipPath);
+        var entry = zip.GetEntry("manifest.json") ?? throw new InvalidDataException("Artifact manifest is missing.");
+        await using var stream = entry.Open();
+        return await JsonSerializer.DeserializeAsync<ArtifactManifest>(stream, Json, ct)
+            ?? throw new InvalidDataException("Artifact manifest is invalid.");
+    }
+
     public static bool IsBinaryBytes(byte[]? bytes)
     {
         if (bytes is null || bytes.Length == 0) return false;

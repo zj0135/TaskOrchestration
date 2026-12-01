@@ -25,24 +25,27 @@ public sealed class DeliverHandler(IProcessHost host, StoragePaths paths, Reposi
         WorkspaceHandle? handle = null;
         WorkspaceReservationDto? reservation = null;
         var released = false;
+        DeliverResult? knownResult = null;
+        var deliveryStarted = false;
 
         try
         {
             ct.ThrowIfCancellationRequested();
-            var manager = new WorkspaceManager(paths, adapter, command);
-            reservation = await api.ReserveWorkspaceAsync(
-                new(work.Lease, payload.Task.Id, runId, payload.WorkspaceGeneration, payload.Project, payload.Task.SourceBranch, payload.BaseRevision, ""), ct);
-            handle = await manager.PrepareAsync(
-                new(payload.Task.Id, runId, payload.WorkspaceGeneration, payload.Project, payload.Task.SourceBranch, payload.BaseRevision, ""),
-                EmitAsync, ct);
-
             DeliverResult result;
             if (payload.InspectOnly)
             {
-                result = await adapter.InspectDeliveryAsync(payload.Task.SourceBranch, handle.CodePath, payload.Target, payload.DeliveryKey, ct);
+                // Inspection must also work after backup recovery or loss of the original workspace.
+                var inspection = Path.Combine(paths.Root, "runner", "delivery-inspections", work.Work.Id.ToString("N"), Guid.NewGuid().ToString("N"));
+                await adapter.CheckoutAsync(payload.Task.SourceBranch, payload.BaseRevision, inspection, $"inspect/{work.Work.Id:N}", ct);
+                result = await adapter.InspectDeliveryAsync(payload.Task.SourceBranch, inspection, payload.Target, payload.DeliveryKey, ct);
             }
             else
             {
+                var manager = new WorkspaceManager(paths, adapter, command);
+                reservation = await api.ReserveWorkspaceAsync(
+                    new(work.Lease, payload.Task.Id, runId, payload.WorkspaceGeneration, payload.Project, payload.Task.SourceBranch, payload.BaseRevision, ""), ct);
+                handle = await manager.PrepareAsync(
+                    new(payload.Task.Id, runId, payload.WorkspaceGeneration, payload.Project, payload.Task.SourceBranch, payload.BaseRevision, ""), EmitAsync, ct);
                 WorkControlDto control;
                 try { control = await api.ControlAsync(work.Lease, ct); }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -55,6 +58,7 @@ public sealed class DeliverHandler(IProcessHost host, StoragePaths paths, Reposi
                     throw new OperationCanceledException("任务已请求取消，终止远端交付。");
 
                 var commitMessage = FormatCommitMessage(payload);
+                deliveryStarted = true;
                 result = await adapter.DeliverAsync(payload.Task.SourceBranch, payload.BaseRevision, handle.CodePath,
                     payload.Target, commitMessage, payload.DeliveryKey, async token =>
                     {
@@ -63,22 +67,42 @@ public sealed class DeliverHandler(IProcessHost host, StoragePaths paths, Reposi
                     }, ct);
             }
 
+            knownResult = result;
+            await state.SaveDeliveryReportAsync(new(work.Lease, payload.Task.Id, runId, payload.RequirementVersion, payload.BaseRevision, result));
+
             if (result.Outcome == DeliveryOutcome.Succeeded)
             {
-                var art = await ValidationRunner.UploadJsonArtifactAsync(api, work.Lease, paths, payload.Task.Id, runId,
-                    ArtifactKind.Delivery, payload.RequirementVersion, result.Revision ?? payload.BaseRevision,
-                    $"delivery-v{payload.RequirementVersion}.json", result, ct);
-                result = result with { DeliveryArtifactId = art.Id };
+                try
+                {
+                    var art = await ValidationRunner.UploadJsonArtifactAsync(api, work.Lease, paths, payload.Task.Id, runId,
+                        ArtifactKind.Delivery, payload.RequirementVersion, result.Revision ?? payload.BaseRevision,
+                        $"delivery-v{payload.RequirementVersion}.json", result, ct);
+                    result = result with { DeliveryArtifactId = art.Id };
+                }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or RunnerApiException or IOException)
+                { /* Durable evidence is retried by RunnerService, including after the work lease closes. */ }
             }
 
-            await handle.ReleaseAsync(command.ProcessExitConfirmed, CancellationToken.None);
-            await api.ReleaseWorkspaceAsync(reservation.WorkspaceId, new(work.Lease, runId, command.ProcessExitConfirmed), CancellationToken.None);
-            released = true;
+            if (handle is not null && reservation is not null)
+            {
+                await handle.ReleaseAsync(command.ProcessExitConfirmed, CancellationToken.None);
+                released = true;
+                try { await api.ReleaseWorkspaceAsync(reservation.WorkspaceId, new(work.Lease, runId, command.ProcessExitConfirmed), CancellationToken.None); }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or RunnerApiException or IOException) { }
+            }
 
             return new(WorkItemStatus.Succeeded, JsonSerializer.SerializeToElement(result, ContractJson.Create()), null, command.ProcessExitConfirmed);
         }
         catch (Exception ex)
         {
+            if (knownResult is not null)
+                return new(WorkItemStatus.Succeeded, JsonSerializer.SerializeToElement(knownResult, ContractJson.Create()), null, command.ProcessExitConfirmed);
+            if (payload.InspectOnly || (deliveryStarted && ex is not RepositoryException { Code: "revalidation_failed" }))
+            {
+                var uncertain = new DeliverResult(DeliveryOutcome.Uncertain, payload.Target, null, null, null, "delivery_uncertain", ex.Message);
+                await state.SaveDeliveryReportAsync(new(work.Lease, payload.Task.Id, runId, payload.RequirementVersion, payload.BaseRevision, uncertain));
+                return new(WorkItemStatus.Succeeded, JsonSerializer.SerializeToElement(uncertain, ContractJson.Create()), null, command.ProcessExitConfirmed);
+            }
             var cancelled = ct.IsCancellationRequested;
             var code = cancelled ? "work_cancelled" : ex is RepositoryException r ? r.Code : "delivery_error";
             return new(cancelled ? WorkItemStatus.Cancelled : WorkItemStatus.Failed, JsonSerializer.SerializeToElement(new { }),

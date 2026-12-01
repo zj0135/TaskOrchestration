@@ -67,6 +67,9 @@ public sealed class ArtifactService(DatabaseStore store, StoragePaths paths)
             {
                 var run = await db.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId && x.TaskId == taskId, ct)
                     ?? throw ConfigurationService.NotFound("Run");
+                if (kind == ArtifactKind.Delivery && await db.Artifacts.FirstOrDefaultAsync(a => a.TaskId == taskId && a.RunId == runId &&
+                    a.Kind == kind && a.RequirementVersion == requirementVersion && a.Sha256 == actualSha, ct) is { } existing)
+                    return existing;
                 var row = new ArtifactRecord
                 {
                     Id = id,
@@ -85,6 +88,8 @@ public sealed class ArtifactService(DatabaseStore store, StoragePaths paths)
                 db.Artifacts.Add(row);
                 return row;
             }, ct);
+
+            if (record.Id != id) File.Delete(finalPath);
 
             return new(record.Id, record.TaskId, record.RunId, record.Kind, record.RequirementVersion, record.Revision,
                 record.Name, record.ContentType, record.LengthBytes.ToString(CultureInfo.InvariantCulture), record.Sha256, record.CreatedAtUtc);

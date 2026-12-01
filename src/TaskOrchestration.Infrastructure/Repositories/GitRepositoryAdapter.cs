@@ -190,6 +190,14 @@ public sealed class GitRepositoryAdapter(RepositoryCommand command, RepositoryOp
             var head = (await Git(directory, ct, "rev-parse", "HEAD")).Trim();
             if (head == baseRevision)
                 return new(DeliveryOutcome.Failed, targetBranch, null, targetBranch, fullMessage, "no_changes_to_deliver", "工作区相对基准版本没有任何代码变更。");
+            var markerCommit = (await Git(directory, ct, "log", "HEAD", "-n", "1", $"--grep={marker}", "--fixed-strings", "--format=%H")).Trim();
+            if (string.IsNullOrEmpty(markerCommit))
+            {
+                // Agent-created commits need the same durable remote identity as commits created here. Keep their history intact.
+                await command.CheckedAsync(options.GitExecutable,
+                    ["-c", "user.name=TaskOrchestration", "-c", "user.email=task@orchestration.local", "commit", "--allow-empty", "-m", fullMessage],
+                    directory, options.CommandTimeoutSeconds, ct);
+            }
         }
 
         var remoteList = await Git(directory, ct, "ls-remote", "--heads", "--", branch.Location, $"refs/heads/{targetBranch}");

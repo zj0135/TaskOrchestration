@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskOrchestration.Core.Contracts;
+using TaskOrchestration.Infrastructure.Artifacts;
 using TaskStatus = TaskOrchestration.Core.Contracts.TaskStatus;
 
 namespace TaskOrchestration.Infrastructure.Persistence;
@@ -44,6 +45,16 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
         if (work.TaskId is not { } taskId) return new(null, []);
         var task = await db.Tasks.FindAsync([taskId], ct) ?? throw ConfigurationService.NotFound("Task");
         var run = work.RunId is { } runId ? await db.Runs.FindAsync([runId], ct) : null;
+
+        // A superseded stage may still report success, failure or cancellation. None may change the current task.
+        if (work.Kind == WorkItemKind.Validate)
+        {
+            var validation = JsonData.Read<ValidateWork>(work.PayloadJson);
+            if (validation.RequirementVersion != task.RequirementVersion || work.RunId != task.CurrentRunId)
+                return new(null, []);
+        }
+        if (work.Kind is WorkItemKind.Execute or WorkItemKind.Dispatch && work.RunId != task.CurrentRunId)
+            return new(null, []);
 
         if (completion.Status == WorkItemStatus.Cancelled || task.CancellationRequested)
         {
@@ -138,6 +149,7 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
         ExecuteResult? result = null;
         if (completion.Result.ValueKind == JsonValueKind.Object && completion.Result.TryGetProperty("outcome", out _))
             result = completion.Result.Deserialize<ExecuteResult>(JsonData.Options);
+        var completedVersion = result?.RequirementVersion ?? run?.RequirementVersion ?? 0;
 
         if (run is not null)
         {
@@ -147,6 +159,7 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
                 run.WorkspaceId = result.WorkspaceId ?? run.WorkspaceId;
                 run.BaseRevision = result.BaseRevision ?? run.BaseRevision;
                 run.ActiveElapsedMilliseconds = Math.Max(run.ActiveElapsedMilliseconds, result.ActiveElapsedMilliseconds);
+                run.RequirementVersion = completedVersion;
             }
             run.FinishedAtUtc = now;
         }
@@ -163,6 +176,16 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
             task.UpdatedAtUtc = now;
             AddTaskEvent(db, task.Id, work.RunId, work.Id, "task.failed", new { role = "Worker", message = reason }, now);
             return new(TaskStatus.Failed, []);
+        }
+
+        // Inputs can arrive after the Runner's final control poll. Schedule another turn instead of relabelling its result.
+        if (completedVersion != task.RequirementVersion || await db.TaskInputs.AnyAsync(x => x.TaskId == task.Id && x.DeliveryStatus == InputDeliveryStatus.Pending, ct))
+        {
+            if (run is not null) run.Status = RunStatus.Finished;
+            var next = await OrchestrationWorkPlanner.BuildExecutePlanAsync(db, task, task.SelectedAgentProfileId!.Value,
+                work.Generation + 1, $"new-input:{work.Id:N}", ct, resumeWaitingRun: true);
+            task.WaitingReason = null;
+            return new(TaskStatus.Queued, [next]);
         }
 
         if (result.Outcome == ExecuteOutcome.WaitingInput)
@@ -183,9 +206,15 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
 
         var projectRow = await db.Projects.AsNoTracking().SingleAsync(x => x.Id == task.ProjectId, ct);
         var project = ConfigurationService.ToDto(projectRow);
+        if (result.ArtifactId is not { } artifactId || !await db.Artifacts.AnyAsync(a => a.Id == artifactId && a.TaskId == task.Id &&
+            a.RunId == work.RunId && a.Kind == ArtifactKind.ChangeSet && a.RequirementVersion == completedVersion, ct))
+        {
+            task.WaitingReason = "执行成果与本轮需求版本不一致，已阻止验证和交付。";
+            return new(TaskStatus.Failed, []);
+        }
         var reworkAttempt = await db.WorkItems.CountAsync(x => x.TaskId == task.Id && x.Kind == WorkItemKind.Validate && x.Status == WorkItemStatus.Succeeded, ct);
         var validatePayload = new ValidateWork(task.Id, project, JsonData.Read<BranchReference>(task.SourceBranchJson),
-            task.RequirementVersion, result.ArtifactId, result.WorkspaceGeneration ?? work.Generation,
+            completedVersion, result.ArtifactId, result.WorkspaceGeneration ?? work.Generation,
             result.BaseRevision ?? run?.BaseRevision ?? "", reworkAttempt);
         var validatePlan = new WorkPlan(WorkItemKind.Validate, $"validate:{task.Id}:{work.Id:N}",
             JsonData.Element(validatePayload), TaskId: task.Id, ProjectId: task.ProjectId, RunId: work.RunId,
@@ -209,10 +238,18 @@ public sealed class OrchestrationCompletionPolicy : IWorkCompletionPolicy
         var val = completion.Result.Deserialize<ValidateResult>(JsonData.Options)
             ?? throw new DomainException("invalid_validation_result", "Missing validation result.");
 
-        if (val.RequirementVersion != task.RequirementVersion)
+        if (val.RequirementVersion != task.RequirementVersion || val.RequirementVersion != valWork.RequirementVersion ||
+            val.ArtifactId != valWork.ArtifactId)
         {
-            // Requirement changed while validation was in flight; let newer work govern.
-            return new(null, []);
+            task.WaitingReason = "验证回执与领取的需求或成果不一致，已阻止交付。";
+            return new(TaskStatus.Failed, []);
+        }
+
+        if (val.ArtifactId is not { } validatedArtifact || !await db.Artifacts.AnyAsync(a => a.Id == validatedArtifact &&
+            a.TaskId == task.Id && a.RunId == work.RunId && a.Kind == ArtifactKind.ChangeSet && a.RequirementVersion == val.RequirementVersion, ct))
+        {
+            task.WaitingReason = "验证关联的成果不存在或需求版本不一致，已阻止交付。";
+            return new(TaskStatus.Failed, []);
         }
 
         if (!val.Configured)
@@ -364,7 +401,7 @@ internal static class OrchestrationWorkPlanner
         var candidates = project.CandidateAgentProfileIds.Length > 0
             ? workers.Where(x => project.CandidateAgentProfileIds.Contains(x.Id)).Select(ConfigurationService.ToDto).ToArray()
             : workers.Select(ConfigurationService.ToDto).ToArray();
-        var inputs = (await db.TaskInputs.AsNoTracking().Where(x => x.TaskId == task.Id).OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
+        var inputs = (await InputsAsync(db, task.Id, ct))
             .Select(TaskProjection.ToInputDto).ToArray();
         var attachments = (await db.Attachments.AsNoTracking().Where(x => x.TaskId == task.Id).OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
             .Select(TaskProjection.ToAttachmentDto).ToArray();
@@ -413,25 +450,25 @@ internal static class OrchestrationWorkPlanner
         var workerRow = await db.AgentProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == workerId, ct)
             ?? throw ConfigurationService.NotFound("Worker Agent");
         var worker = ConfigurationService.ToDto(workerRow);
-        var pendingInputs = (await db.TaskInputs.AsNoTracking()
-            .Where(x => x.TaskId == task.Id && x.DeliveryStatus == InputDeliveryStatus.Pending)
-            .OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
+        var allInputs = await InputsAsync(db, task.Id, ct);
+        var pendingInputs = allInputs.Where(x => x.DeliveryStatus == InputDeliveryStatus.Pending)
             .Select(TaskProjection.ToInputDto).ToArray();
-        var uncertainInputs = (await db.TaskInputs.AsNoTracking()
-            .Where(x => x.TaskId == task.Id && x.RequirementVersion == task.RequirementVersion && x.DeliveryStatus == InputDeliveryStatus.Uncertain)
-            .OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
-            .Select(x => $"输入({x.CreatedAtUtc:HH:mm:ss})：{TruncateText(x.Content, 300)}").ToArray();
+        var uncertainInputs = allInputs.Where(x => x.DeliveryStatus is InputDeliveryStatus.Sent or InputDeliveryStatus.Uncertain)
+            .Select(x => $"输入 {x.Id}（需求 v{x.RequirementVersion}，{x.CreatedAtUtc:O}）：{x.Content}").ToArray();
         var attachments = (await db.Attachments.AsNoTracking().Where(x => x.TaskId == task.Id).OrderBy(x => x.CreatedAtUtc).ToListAsync(ct))
             .Select(TaskProjection.ToAttachmentDto).ToArray();
-        var workspaces = await db.Workspaces.AsNoTracking()
+        // Completion can release ownership and update the previous run in this same transaction.
+        var workspaces = await db.Workspaces
             .Where(x => x.TaskId == task.Id)
             .OrderByDescending(x => x.Generation).ToListAsync(ct);
+        if (workspaces.Any(x => x.CleanupStatus == WorkspaceCleanupStatus.PendingCleanup))
+            throw new DomainException("workspace_cleanup_in_progress", "工作区正在核验或清理，请稍后重试；已有修改仍在保全检查中。", 409);
         var maxWsGen = workspaces.Select(x => (int?)x.Generation).Max() ?? 0;
         var hasUnconfirmedOwner = workspaces.Any(x => x.OwningRunId != null);
         var workspace = workspaces.FirstOrDefault(x =>
-            x.State == "Ready" && x.OwningRunId == null && x.CleanupStatus == WorkspaceCleanupStatus.Active &&
+            x.State == "Ready" && x.OwningRunId == null && x.CleanupStatus is WorkspaceCleanupStatus.Active or WorkspaceCleanupStatus.Skipped &&
             x.RepositoryReferenceJson == task.SourceBranchJson && Directory.Exists(x.Path));
-        var previousRun = await db.Runs.AsNoTracking()
+        var previousRun = await db.Runs
             .Where(x => x.TaskId == task.Id && x.Role == AgentRole.Worker)
             .OrderByDescending(x => x.Attempt).FirstOrDefaultAsync(ct);
         var canReuseWorkspace = workspace is not null && MatchesProjectVersion(previousRun, project.Version);
@@ -447,8 +484,13 @@ internal static class OrchestrationWorkPlanner
             if (latestChangeSet is not null && File.Exists(latestChangeSet.Path))
             {
                 restoreFromArtifactId = latestChangeSet.Id;
-                restoreBaseRevision = latestChangeSet.Revision;
+                var manifest = await ArtifactPackage.ReadManifestAsync(latestChangeSet.Path, ct);
+                if (manifest.TaskId != task.Id || manifest.RunId != latestChangeSet.RunId || string.IsNullOrWhiteSpace(manifest.BaseRevision))
+                    throw new DomainException("artifact_restore_invalid", "成果恢复清单与任务不匹配，已保留原工作区。");
+                restoreBaseRevision = manifest.BaseRevision;
             }
+            else if (workspaces.Any(x => x.CleanupStatus == WorkspaceCleanupStatus.Cleaned || x.State == "RecoveryRequired"))
+                throw new DomainException("artifact_restore_missing", "原工作区已清理或来自中断快照，缺少完整成果，无法自动重建。请检查保留的恢复材料。", 409);
         }
         var sameReqRecovery = previousRun is not null && previousRun.RequirementVersion == task.RequirementVersion &&
             previousRun.Status is RunStatus.Interrupted or RunStatus.Cancelling;
@@ -466,13 +508,19 @@ internal static class OrchestrationWorkPlanner
             elapsed,
             handoff,
             restoreFromArtifactId,
-            uncertainInputs.Length > 0 ? uncertainInputs : null));
+            uncertainInputs.Length > 0 ? uncertainInputs : null,
+            allInputs.Where(x => x.DeliveryStatus is InputDeliveryStatus.Sent or InputDeliveryStatus.Uncertain).Select(TaskProjection.ToInputDto).ToArray()));
         return new WorkPlan(WorkItemKind.Execute, $"execute:{task.Id}:{idempotencySuffix}", payload,
             TaskId: task.Id, AgentProfileId: worker.Id, ProjectId: project.Id, Generation: effectiveGeneration);
     }
 
-    private static string TruncateText(string text, int max) =>
-        string.IsNullOrEmpty(text) || text.Length <= max ? text : text[..max] + "…";
+    private static async Task<TaskInputRecord[]> InputsAsync(OrchestrationDbContext db, Guid taskId, CancellationToken ct)
+    {
+        var persisted = await db.TaskInputs.Where(x => x.TaskId == taskId).ToListAsync(ct);
+        // Include inputs added in this transaction before SaveChanges (clarification, continuation and validation rework).
+        return persisted.Concat(db.TaskInputs.Local.Where(x => x.TaskId == taskId)).DistinctBy(x => x.Id)
+            .OrderBy(x => x.CreatedAtUtc).ToArray();
+    }
 
     public static WorkPlan BuildDeliverPlan(TaskRecord task, ProjectDto project, Guid artifactId, int workspaceGeneration,
         string baseRevision, bool inspectOnly, string? completionSummary)
@@ -489,7 +537,7 @@ internal static class OrchestrationWorkPlanner
             deliveryKey, target, workspaceGeneration, baseRevision, inspectOnly, completionSummary);
         var idempotencyKey = inspectOnly
             ? $"deliver-inspect:{task.Id}:{artifactId:N}:{DateTimeOffset.UtcNow.UtcTicks}"
-            : $"deliver:{task.Id}:{artifactId:N}:{deliveryKey}";
+            : $"deliver:{task.Id}:{artifactId:N}:{deliveryKey}:{Guid.NewGuid():N}";
         return new WorkPlan(WorkItemKind.Deliver, idempotencyKey, JsonData.Element(deliverPayload),
             TaskId: task.Id, ProjectId: task.ProjectId, RunId: task.CurrentRunId, Generation: workspaceGeneration);
     }

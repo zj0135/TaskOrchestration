@@ -68,6 +68,9 @@ const changeKindMeta: Record<ChangeKind, { label: string; tone: BadgeTone }> = {
 
 let eventCursor: string | null = null
 let unsubscribe: (() => void) | null = null
+let taskEpoch = 0
+let snapshotRequest = 0
+let catchUpPromise: Promise<void> | null = null
 let cancelOpId = ''
 let cancelVersion = -1
 let retryOpId = ''
@@ -159,14 +162,23 @@ function mergeEvents(incoming: TaskEventDto[]) {
   for (const e of events.value) map.set(e.eventId, e)
   for (const e of incoming) map.set(e.eventId, e)
   const sorted = Array.from(map.values()).sort(
-    (a, b) => Number(a.eventId) - Number(b.eventId),
+    (a, b) => BigInt(a.eventId) < BigInt(b.eventId) ? -1 : BigInt(a.eventId) > BigInt(b.eventId) ? 1 : 0,
   )
   events.value = sorted
-  if (sorted.length > 0) eventCursor = sorted[sorted.length - 1].eventId
+  // Live arrivals may skip persisted events. Only REST pagination advances the contiguous history cursor.
 }
 
 async function catchUpEvents() {
   if (!taskId.value) return
+  if (catchUpPromise) return catchUpPromise
+  const epoch = taskEpoch
+  const id = taskId.value
+  const promise = readEventPages(id, epoch)
+  catchUpPromise = promise
+  try { await promise } finally { if (catchUpPromise === promise) catchUpPromise = null }
+}
+
+async function readEventPages(id: string, epoch: number) {
   try {
     let after = eventCursor
     let more = true
@@ -176,9 +188,11 @@ async function catchUpEvents() {
         items: TaskEventDto[]
         nextCursor: string | null
         hasMore: boolean
-      }>(`/tasks/${taskId.value}/events${qs}`)
+      }>(`/tasks/${id}/events${qs}`)
+      if (epoch !== taskEpoch || id !== taskId.value) return
       mergeEvents(page.items)
       after = page.nextCursor
+      eventCursor = after
       more = page.hasMore
       if (!page.items.length) break
     }
@@ -189,6 +203,9 @@ async function catchUpEvents() {
 
 async function loadSnapshot() {
   if (!taskId.value) return
+  const id = taskId.value
+  const epoch = taskEpoch
+  const request = ++snapshotRequest
   try {
     const [d, r, c, v] = await Promise.all([
       api<TaskDetailDto>(`/tasks/${taskId.value}`),
@@ -196,45 +213,50 @@ async function loadSnapshot() {
       api<TaskChangesDto>(`/tasks/${taskId.value}/changes`),
       api<TaskValidationDto>(`/tasks/${taskId.value}/validation`),
     ])
+    if (epoch !== taskEpoch || id !== taskId.value || request !== snapshotRequest) return
     detail.value = d
     runs.value = r
     changes.value = c
     validation.value = v
     error.value = ''
   } catch (e) {
-    error.value = message(e)
+    if (epoch === taskEpoch && request === snapshotRequest) error.value = message(e)
   } finally {
-    loading.value = false
+    if (epoch === taskEpoch && request === snapshotRequest) loading.value = false
   }
 }
 
 async function initializeTask() {
+  const epoch = ++taskEpoch
   loading.value = true
   events.value = []
   eventCursor = null
+  catchUpPromise = null
+  detail.value = null
   selectedRunFilter.value = ''
   unsubscribe?.()
   unsubscribe = null
 
-  await loadSnapshot()
-  await catchUpEvents()
-
-  if (detail.value) {
-    unsubscribe = await subscribeTask(taskId.value, {
-      onTaskUpdated: () => void loadSnapshot(),
+  const subscription = await subscribeTask(taskId.value, {
+      onTaskUpdated: () => { if (epoch === taskEpoch) void loadSnapshot() },
       onEventsAdded: (incoming) => {
+        if (epoch !== taskEpoch) return
         mergeEvents(incoming)
         void loadSnapshot()
       },
       onReconnected: () => {
+        if (epoch !== taskEpoch) return
         void loadSnapshot()
         void catchUpEvents()
       },
       onStateChange: (connected) => {
-        liveConnected.value = connected
+        if (epoch === taskEpoch) liveConnected.value = connected
       },
-    })
-  }
+  })
+  if (epoch !== taskEpoch) { subscription(); return }
+  unsubscribe = subscription
+  await loadSnapshot()
+  await catchUpEvents()
 }
 
 function setTab(tab: TabKey) {
@@ -371,7 +393,7 @@ async function submitContinue() {
 
 watch(taskId, () => void initializeTask())
 onMounted(() => void initializeTask())
-onUnmounted(() => unsubscribe?.())
+onUnmounted(() => { taskEpoch++; unsubscribe?.() })
 </script>
 
 <template>

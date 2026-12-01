@@ -40,11 +40,14 @@ export async function subscribeBoard(handlers: BoardSubscriptionHandlers) {
   const onBoardUpdated = (cards: TaskCardDto[]) => {
     if (active) handlers.onUpdated(cards)
   }
-  const onReconnected = () => {
+  const onReconnected = async () => {
     if (!active) return
-    handlers.onStateChange?.(true)
-    void connection?.invoke('SubscribeBoard').catch(() => {})
-    handlers.onReconnected?.()
+    try {
+      await connection?.invoke('SubscribeBoard')
+      if (!active) return
+      handlers.onStateChange?.(true)
+      handlers.onReconnected?.()
+    } catch { handlers.onStateChange?.(false) }
   }
   const onReconnecting = () => {
     if (active) handlers.onStateChange?.(false)
@@ -94,11 +97,14 @@ export async function subscribeTask(
     if (active)
       handlers.onEventsAdded(events.filter((e) => e.taskId === taskId))
   }
-  const onReconnected = () => {
+  const onReconnected = async () => {
     if (!active) return
-    handlers.onStateChange?.(true)
-    void connection?.invoke('SubscribeTask', taskId).catch(() => {})
-    handlers.onReconnected?.()
+    try {
+      await connection?.invoke('SubscribeTask', taskId)
+      if (!active) return
+      handlers.onStateChange?.(true)
+      handlers.onReconnected?.()
+    } catch { handlers.onStateChange?.(false) }
   }
   const onReconnecting = () => {
     if (active) handlers.onStateChange?.(false)

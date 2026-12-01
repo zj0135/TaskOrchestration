@@ -290,6 +290,7 @@ export interface ExecuteResult {
   activeElapsedMilliseconds: number
   report: ExecutionReportDto | null
   artifactId: string | null
+  requirementVersion: number | null
 }
 
 export interface ExecuteWork {
@@ -306,6 +307,7 @@ export interface ExecuteWork {
   handoffSummary: string | null
   restoreFromArtifactId: string | null
   uncertainInputNotes: Array<string> | null
+  uncertainInputs: Array<TaskInputDto> | null
 }
 
 export interface ExecutionReportDto {

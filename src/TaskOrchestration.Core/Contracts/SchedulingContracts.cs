@@ -9,11 +9,11 @@ public sealed record DispatchResult(Guid? SelectedAgentProfileId, string? Reason
 public sealed record ExecuteWork(TaskDto Task, ProjectDto Project, AgentProfileDto WorkerAgent, TaskInputDto[] PendingInputs,
     AttachmentDto[] Attachments, string? PreviousSessionId, Guid? ExistingWorkspaceId, int? ExistingGeneration,
     string? ExistingBaseRevision, long PreviousActiveElapsedMilliseconds, string? HandoffSummary,
-    Guid? RestoreFromArtifactId = null, string[]? UncertainInputNotes = null);
+    Guid? RestoreFromArtifactId = null, string[]? UncertainInputNotes = null, TaskInputDto[]? UncertainInputs = null);
 public sealed record ExecutionReportDto(string Outcome, string Summary, string[] Artifacts, string[] Validation, string[] Blockers, string? Question);
 public sealed record ExecuteResult(ExecuteOutcome Outcome, string? Summary, string? Question, string? SessionId,
     Guid? WorkspaceId, int? WorkspaceGeneration, string? BaseRevision, long ActiveElapsedMilliseconds,
-    ExecutionReportDto? Report, Guid? ArtifactId = null);
+    ExecutionReportDto? Report, Guid? ArtifactId = null, int? RequirementVersion = null);
 public sealed record ValidateWork(Guid TaskId, ProjectDto Project, BranchReference Branch, int RequirementVersion,
     Guid? ArtifactId, int WorkspaceGeneration, string BaseRevision, int ReworkAttempt);
 public sealed record ValidateResult(Guid? ArtifactId, int RequirementVersion, bool Configured, bool Passed,

@@ -96,6 +96,15 @@ public sealed class SvnRepositoryAdapter(RepositoryCommand command, RepositoryOp
         var currentRevision = rootEntry.Attribute("revision")?.Value ?? baseRevision;
         var status = await Xml(directory, ct, "status", "--", ".");
 
+        // SVN reports an unversioned directory once, without its children. Stage it using SVN's own ignore rules,
+        // then collect the resulting file entries so the package and eventual commit contain the same additions.
+        var unversionedPaths = status.Descendants("entry")
+            .Where(e => (string?)e.Element("wc-status")?.Attribute("item") == "unversioned")
+            .Select(e => e.Attribute("path")!.Value).ToArray();
+        foreach (var batch in unversionedPaths.Chunk(100))
+            await Svn(directory, ct, ["add", "--parents", "--", .. batch.Select(path => Peg(path))]);
+        if (unversionedPaths.Length > 0) status = await Xml(directory, ct, "status", "--", ".");
+
         var files = new List<CollectedFileChange>();
         foreach (var entry in status.Descendants("entry"))
         {
