@@ -1,3 +1,4 @@
+import './lib/uuid'
 import { createApp, type Directive } from 'vue'
 import { createPinia } from 'pinia'
 import { createRouter, createWebHistory } from 'vue-router'
