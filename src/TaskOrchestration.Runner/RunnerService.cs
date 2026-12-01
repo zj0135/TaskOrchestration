@@ -177,7 +177,12 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
         await flushGate.WaitAsync(ct);
         try
         {
-            await FlushEventsAsync(ct);
+            // A transient API/network failure here must not starve the completion loop below,
+            // otherwise a finished work item can never report and the task stays "running".
+            try { await FlushEventsAsync(ct); }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+            { logger.LogDebug("Event flush deferred: {Error}", ex.Message); }
+
             foreach (var file in Directory.EnumerateFiles(state.CompletionsDirectory, "*.json"))
             {
                 var item = await state.ReadAsync<CompleteWorkRequest>(file, ct);
@@ -216,6 +221,10 @@ public sealed class RunnerService(RunnerApiClient api, RunnerState state, Storag
             }
             catch (RunnerApiException ex) when (ex.Status == 409)
             { state.Reject(file); logger.LogWarning("Retained rejected event {EventId}: {Code}", item.SourceEventId, ex.Code); }
+            // A rejected payload/identity (400) or any other non-retryable 4xx can never succeed on retry.
+            // Quarantine it instead of blocking every later event and the completion loop behind it.
+            catch (RunnerApiException ex) when (ex.Status is >= 400 and < 500)
+            { state.Reject(file); logger.LogWarning("Rejected invalid event {EventId}: {Status} {Code}", item.SourceEventId, ex.Status, ex.Code); }
         }
     }
     private Task SaveManifestAsync(Active running) => state.SaveManifestAsync(new(

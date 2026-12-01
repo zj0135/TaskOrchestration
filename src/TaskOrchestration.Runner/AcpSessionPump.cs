@@ -169,7 +169,49 @@ internal sealed class AcpSessionPump
 
     public Task AppendAsync(string type, object payload, bool isReplay = false) =>
         state.AppendEventAsync(new(Guid.NewGuid(), work.Lease, work.Work.TaskId, work.Work.RunId, type,
-            JsonSerializer.SerializeToElement(payload, ContractJson.Create()), isReplay, DateTimeOffset.UtcNow));
+            FitPayload(JsonSerializer.SerializeToElement(payload, ContractJson.Create())), isReplay, DateTimeOffset.UtcNow));
+
+    // The API rejects events whose payload exceeds 65536 characters (WorkQueue.ReportEventsAsync).
+    // Tool call payloads can embed whole file contents/diffs, so keep a margin and degrade to a
+    // compact summary instead of letting the event poison the whole spool queue.
+    internal const int MaxPayloadChars = 60000;
+    private const int TruncatedTextChars = 4000;
+
+    private static JsonElement FitPayload(JsonElement payload)
+    {
+        if (payload.GetRawText().Length <= MaxPayloadChars) return payload;
+
+        var options = ContractJson.Create();
+        var truncated = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        string? text = null;
+        if (payload.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in payload.EnumerateObject())
+            {
+                // Keep small scalar fields (toolCallId/title/kind/status...) so the timeline stays useful.
+                var raw = property.Value.GetRawText();
+                if (raw.Length <= 1024) truncated[property.Name] = property.Value.Clone();
+                else if (text is null && property.Value.ValueKind == JsonValueKind.String)
+                    text = property.Value.GetString();
+            }
+        }
+
+        if (text is not null)
+            truncated["text"] = JsonSerializer.SerializeToElement(
+                text.Length <= TruncatedTextChars ? text : text[..TruncatedTextChars] + "…[truncated]", options);
+        truncated["payloadTruncated"] = JsonSerializer.SerializeToElement(true, options);
+        truncated["payloadOriginalChars"] = JsonSerializer.SerializeToElement(payload.GetRawText().Length, options);
+
+        var fitted = JsonSerializer.SerializeToElement(truncated, options);
+        if (fitted.GetRawText().Length <= MaxPayloadChars) return fitted;
+
+        // Last resort: drop everything but the marker so the event can never block the queue.
+        return JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+        {
+            ["payloadTruncated"] = JsonSerializer.SerializeToElement(true, options),
+            ["payloadOriginalChars"] = JsonSerializer.SerializeToElement(payload.GetRawText().Length, options)
+        }, options);
+    }
 
     public static string? ExtractJsonObject(string text)
     {
